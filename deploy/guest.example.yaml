@@ -1,0 +1,4 @@
+# azima guest configuration for one workbench (served by Kalip).
+api_url: https://azima.example.com
+usbip_address: azima-usbip.example.com:443
+token: <secret workbench token>

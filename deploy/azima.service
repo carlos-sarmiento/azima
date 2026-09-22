@@ -1,0 +1,25 @@
+# Azima USB lending host. Configuration comes from Kalip:
+#   /etc/azima/azima.env sets AZIMA_CONFIG_URL and AZIMA_CONFIG_TOKEN_FILE.
+[Unit]
+Description=Azima USB lending host
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/azima/azima.env
+ExecStartPre=/usr/sbin/modprobe usbip-host
+ExecStart=/usr/local/bin/azima host
+Restart=always
+RestartSec=5
+StateDirectory=azima
+StateDirectoryMode=0700
+# Root is required for sysfs writes (usbip-host bind, usbip_sockfd).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

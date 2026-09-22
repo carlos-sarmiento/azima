@@ -1,0 +1,96 @@
+# Azima
+
+Azima (Swahili *-azima*: to lend or borrow an object that must be returned)
+lends physical USB devices plugged into a small USB host to agents' Kata
+workbenches over USB/IP. Every use is authorized by a Nebartva grant, and the
+USB host is the single enforcement point.
+
+One static binary has two modes:
+
+- `azima host` runs as a systemd service on the USB host. It lists
+  shareable devices, serves the MCP tools, tracks claims, checks grants, and
+  hands authenticated USB/IP connections to the kernel.
+- `azima guest` runs inside each workbench. It follows the host's view of
+  that workbench's claims and keeps each claimed device attached through
+  `vhci_hcd`.
+
+## How a device reaches a workbench
+
+```text
+workbench kernel ⇄ socketpair ⇄ azima guest ══TLS══ TLS proxy (USB host)
+    ── localhost TCP ──► azima host → usbip_sockfd → device
+```
+
+A TLS proxy terminates TLS on the USB host and forwards plain TCP locally. The
+workbench sends `AZIMA/1 <workbench-token>` and a standard `OP_REQ_IMPORT`;
+the host accepts only a device claimed by that workbench's agent and gives
+the accepted socket to the kernel. The workbench kernel cannot speak TLS, so
+the guest splices between TLS and a local socket pair whose other end is
+attached to `vhci_hcd`.
+
+## Agent contract
+
+MCP endpoint: `POST /mcp`. Tools:
+
+| Tool             | Nebartva capability                        |
+| ---------------- | ------------------------------------------ |
+| `list_devices`   | `usb.list`, payload `{"resource":"azima"}` |
+| `attach_device`  | `usb.device`, payload `{"device":"<id>"}`  |
+| `release_device` | identity only; the caller must hold it     |
+
+- `usb.list` grants may be standing. `usb.device` grants are finite, 300 to
+  259,200 seconds.
+- `release_device` ends the claim but never the grant.
+- A grant that is released, revoked, or expired ends the claim and drops the
+  connection. Grants are checked every 5 seconds per claim. If Nebartva is
+  unreachable for more than 5 minutes the claim is suspended and resumes
+  automatically.
+- Other agents' claims are visible in `list_devices` as `held_by`.
+
+The embedded skill (`internal/mcp/skills/azima/SKILL.md`) documents the
+workflow for agents.
+
+## Host endpoints
+
+| Path                          | Caller                    |
+| ----------------------------- | ------------------------- |
+| `POST /mcp`                   | agents (Nebartva)         |
+| `GET /v1/workbench/state`     | workbenches (long poll)   |
+| `POST /nebartva/validate`     | Nebartva grant validation |
+| `POST /nebartva/revocations`  | Nebartva revocation push  |
+| `GET /health`                 | monitoring                |
+
+The USB/IP listener is separate (`listen.usbip`).
+
+## Configuration
+
+Both modes read strict YAML from `--config FILE` (mode 0600) or from Kalip
+with `--config-url` and `--config-token-file` (or the `AZIMA_CONFIG*`
+environment variables). See `deploy/host.example.yaml` and
+`deploy/guest.example.yaml`. `deploy/azima.service` is the host unit.
+
+## Development
+
+```sh
+make check   # gofmt, vet, race tests, release-policy tests
+make e2e     # boots a QEMU VM and exercises the real kernel path
+make release # linux amd64/arm64 archives plus SHA256SUMS in dist/
+```
+
+The e2e VM uses one kernel as both USB host and workbench: a configfs ACM
+gadget on `dummy_hcd` is the device, a fake Nebartva and a TLS terminator
+stand in for the real services, and the test drives the MCP tools while
+moving bytes through the serial link. It uses KVM when `/dev/kvm` exists and
+TCG otherwise.
+
+## Releases
+
+CalVer in `VERSION` (`YYYY.MM.DD`, `.N` for same-day releases). Pushing a
+new version to `main` publishes a release with the binary archives,
+the Kata guest kernel archive (`azima-kata-kernel_<version>_amd64.tar.gz`,
+built from `kernel/`), and `SHA256SUMS`.
+
+Kata's own guest kernels have no USB support. `kernel/` pins Kata's shipped
+config for one Kata release and adds `kernel/usbip.conf`; the build fails if
+any requested option is dropped. Keeping that pin current is a
+follow-up.

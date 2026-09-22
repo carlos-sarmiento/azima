@@ -1,0 +1,139 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlos-sarmiento/azima/internal/claims"
+	"github.com/carlos-sarmiento/azima/internal/hostusb"
+	"github.com/carlos-sarmiento/azima/internal/nebartva"
+)
+
+// fakeAuth identifies the agent from a test header and grants what the
+// grants map allows.
+type fakeAuth struct{ grants map[string]bool }
+
+func (f fakeAuth) AuthenticateIdentity(_ context.Context, r *http.Request, _ []byte) (nebartva.Decision, int) {
+	return nebartva.Decision{AgentID: r.Header.Get("X-Agent")}, 0
+}
+
+func (f fakeAuth) Authorize(_ context.Context, r *http.Request, _ []byte, cap, device string) (nebartva.Decision, int) {
+	agent := r.Header.Get("X-Agent")
+	if !f.grants[agent+" "+cap+" "+device] {
+		return nebartva.Decision{}, http.StatusForbidden
+	}
+	exp := time.Now().Add(time.Hour)
+	return nebartva.Decision{AgentID: agent, GrantID: agent + "-grant", ExpiresAt: &exp}, 0
+}
+
+type inv map[string]hostusb.Device
+
+func (i inv) Devices() map[string]hostusb.Device { return i }
+
+type kernel struct{}
+
+func (kernel) Status(string) int       { return 0 }
+func (kernel) Disconnect(string) error { return nil }
+
+type grants struct{}
+
+func (grants) GrantActive(context.Context, string) (bool, error) { return true, nil }
+
+func server(t *testing.T) *Server {
+	devices := inv{"303a-1001-X": {ID: "303a-1001-X", BusID: "1-1.1", VendorID: "303a", ProductID: "1001", Speed: "12"}}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m, err := claims.New(filepath.Join(t.TempDir(), "claims.json"), kernel{}, grants{}, devices, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Server{
+		Auth:      fakeAuth{grants: map[string]bool{"alice usb.list ": true, "carol usb.list ": true, "alice usb.device 303a-1001-X": true, "carol usb.device 303a-1001-X": true}},
+		Inventory: devices, Claims: m, Version: "test", Log: log,
+	}
+}
+
+func call(t *testing.T, s *Server, agent, tool string, args map[string]any) (int, map[string]any, string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args}})
+	r := httptest.NewRequest("POST", "/mcp", strings.NewReader(string(body)))
+	r.Header.Set("X-Agent", agent)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	var out map[string]any
+	json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out, w.Body.String()
+}
+
+func TestToolsFlow(t *testing.T) {
+	s := server(t)
+	dev := map[string]any{"device_id": "303a-1001-X"}
+
+	if code, _, body := call(t, s, "bob", "list_devices", map[string]any{}); code != 403 || !strings.Contains(body, `type usb.list, payload {"resource":"azima"}`) {
+		t.Fatalf("ungranted list: %d %s", code, body)
+	}
+	if code, _, body := call(t, s, "bob", "attach_device", dev); code != 403 || !strings.Contains(body, `payload {"device":"303a-1001-X"}`) {
+		t.Fatalf("ungranted attach: %d %s", code, body)
+	}
+	if _, out, _ := call(t, s, "alice", "attach_device", dev); out["result"].(map[string]any)["isError"] == true {
+		t.Fatalf("attach: %v", out)
+	}
+	_, out, _ := call(t, s, "carol", "list_devices", map[string]any{})
+	devices := out["result"].(map[string]any)["structuredContent"].(map[string]any)["devices"].([]any)
+	held := devices[0].(map[string]any)["held_by"].(map[string]any)
+	if held["agent_id"] != "alice" || held["grant_expires_at"] != nil {
+		t.Fatalf("carol should see alice holding it without alice's grant details: %v", held)
+	}
+	_, out, _ = call(t, s, "carol", "attach_device", dev)
+	res := out["result"].(map[string]any)
+	if res["isError"] != true || !strings.Contains(res["content"].([]any)[0].(map[string]any)["text"].(string), "held by agent alice") {
+		t.Fatalf("carol attach should name the holder: %v", res)
+	}
+	_, out, _ = call(t, s, "carol", "release_device", dev)
+	if out["result"].(map[string]any)["isError"] != true {
+		t.Fatal("carol released alice's device")
+	}
+	_, out, _ = call(t, s, "alice", "release_device", dev)
+	if out["result"].(map[string]any)["isError"] == true {
+		t.Fatalf("release: %v", out)
+	}
+	if _, out, _ = call(t, s, "carol", "attach_device", dev); out["result"].(map[string]any)["isError"] == true {
+		t.Fatalf("carol attach after release: %v", out)
+	}
+}
+
+func TestProtocolEdges(t *testing.T) {
+	s := server(t)
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"unknown_tool", map[string]any{}},
+		{"attach_device", map[string]any{"device_id": "../etc"}},
+		{"attach_device", map[string]any{"device_id": "303a-1001-X", "extra": 1}},
+		{"list_devices", map[string]any{"x": 1}},
+	} {
+		if _, out, _ := call(t, s, "alice", tc.tool, tc.args); out["error"].(map[string]any)["code"] != float64(-32602) {
+			t.Errorf("%s %v: %v", tc.tool, tc.args, out)
+		}
+	}
+	r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}`))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if !strings.Contains(w.Body.String(), "-32600") {
+		t.Fatalf("duplicate keys accepted: %s", w.Body)
+	}
+	r = httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if !strings.Contains(w.Body.String(), "release_device") {
+		t.Fatalf("tools/list: %s", w.Body)
+	}
+}

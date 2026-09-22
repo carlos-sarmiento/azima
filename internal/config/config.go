@@ -1,0 +1,187 @@
+// Package config loads Azima's strict YAML configuration from a protected
+// file or from Kalip.
+package config
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Duration struct{ time.Duration }
+
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	v, err := time.ParseDuration(n.Value)
+	d.Duration = v
+	return err
+}
+
+type Host struct {
+	Listen struct {
+		HTTP  string `yaml:"http"`
+		USBIP string `yaml:"usbip"`
+	} `yaml:"listen"`
+	StateDir string `yaml:"state_dir"`
+	Nebartva struct {
+		AuthorityURL    string   `yaml:"authority_url"`
+		ServiceToken    string   `yaml:"service_token"`
+		ValidationToken string   `yaml:"validation_token"`
+		Timeout         Duration `yaml:"timeout"`
+	} `yaml:"nebartva"`
+	Workbenches []struct {
+		AgentID     string `yaml:"agent_id"`
+		TokenSHA256 string `yaml:"token_sha256"`
+	} `yaml:"workbenches"`
+	USB struct {
+		Deny []string `yaml:"deny"`
+	} `yaml:"usb"`
+}
+
+// WorkbenchTokens maps sha256(token) hex to agent ID.
+func (h Host) WorkbenchTokens() map[string]string {
+	out := map[string]string{}
+	for _, w := range h.Workbenches {
+		out[strings.ToLower(w.TokenSHA256)] = w.AgentID
+	}
+	return out
+}
+
+func (h *Host) validate() error {
+	if h.Listen.HTTP == "" || h.Listen.USBIP == "" || h.StateDir == "" {
+		return errors.New("listen.http, listen.usbip, and state_dir are required")
+	}
+	if h.Nebartva.AuthorityURL == "" || h.Nebartva.ServiceToken == "" || h.Nebartva.ValidationToken == "" {
+		return errors.New("nebartva authority_url, service_token, and validation_token are required")
+	}
+	seen := map[string]bool{}
+	for _, w := range h.Workbenches {
+		b, err := hex.DecodeString(w.TokenSHA256)
+		if w.AgentID == "" || err != nil || len(b) != sha256.Size || seen[w.AgentID] {
+			return fmt.Errorf("workbench %q: agent_id must be unique and token_sha256 a SHA-256 hex digest", w.AgentID)
+		}
+		seen[w.AgentID] = true
+	}
+	return nil
+}
+
+type Guest struct {
+	APIURL       string `yaml:"api_url"`
+	USBIPAddress string `yaml:"usbip_address"`
+	Token        string `yaml:"token"`
+	// CAFile optionally pins a CA bundle (tests); production uses system roots.
+	CAFile string `yaml:"ca_file"`
+	// RunDir receives status.json and per-device tty links.
+	RunDir string `yaml:"run_dir"`
+}
+
+func (g *Guest) validate() error {
+	u, err := url.Parse(g.APIURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("api_url must be an https URL")
+	}
+	if g.USBIPAddress == "" || len(g.Token) < 32 {
+		return errors.New("usbip_address and a token of at least 32 characters are required")
+	}
+	if g.RunDir == "" {
+		g.RunDir = "/run/azima"
+	}
+	return nil
+}
+
+func decode(data []byte, v interface{ validate() error }) error {
+	if len(data) > 1<<20 {
+		return errors.New("config larger than 1 MiB")
+	}
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	d.KnownFields(true)
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		return errors.New("config must be a single YAML document")
+	}
+	return v.validate()
+}
+
+// Source is either a local file or a Kalip URL plus bearer token file.
+type Source struct {
+	File      string
+	URL       string
+	TokenFile string
+}
+
+func (s Source) read(ctx context.Context) ([]byte, error) {
+	if s.URL == "" {
+		info, err := os.Stat(s.File)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("%s must be a regular file readable only by its owner", s.File)
+		}
+		return os.ReadFile(s.File)
+	}
+	u, err := url.Parse(s.URL)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return nil, errors.New("config URL must be https without credentials")
+	}
+	token, err := os.ReadFile(s.TokenFile)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("config fetch: HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+}
+
+func LoadHost(ctx context.Context, s Source) (Host, error) {
+	var h Host
+	data, err := s.read(ctx)
+	if err == nil {
+		err = decode(data, &h)
+	}
+	return h, err
+}
+
+func LoadGuest(ctx context.Context, s Source) (Guest, error) {
+	var g Guest
+	data, err := s.read(ctx)
+	if err == nil {
+		err = decode(data, &g)
+	}
+	return g, err
+}
+
+// ParseHost and ParseGuest decode in-memory documents (tests, tooling).
+func ParseHost(data []byte) (Host, error) {
+	var h Host
+	return h, decode(data, &h)
+}
+
+func ParseGuest(data []byte) (Guest, error) {
+	var g Guest
+	return g, decode(data, &g)
+}

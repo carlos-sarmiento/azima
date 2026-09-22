@@ -1,0 +1,14 @@
+# azima host configuration (served by Kalip; secrets live in the sops overlay).
+listen:
+  http: 127.0.0.1:8740   # behind a TLS proxy on the same host
+  usbip: 127.0.0.1:8741
+state_dir: /var/lib/azima
+nebartva:
+  authority_url: https://nebartva.example.com
+  service_token: <secret>
+  validation_token: <secret>
+workbenches:
+  - agent_id: alice
+    token_sha256: <sha256 hex of alice's workbench token>
+usb:
+  deny: []   # extra "vid:pid" or port paths that must never be lent

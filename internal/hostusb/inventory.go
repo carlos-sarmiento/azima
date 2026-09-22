@@ -1,0 +1,241 @@
+// Package hostusb reads the USB host's device inventory from sysfs and drives
+// the usbip-host driver. Paths are resolved under Root so tests can use a
+// fixture tree; production uses "/".
+package hostusb
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/carlos-sarmiento/azima/internal/usbip"
+)
+
+// Device is one shareable USB device.
+type Device struct {
+	ID           string `json:"device_id"`
+	BusID        string `json:"port"`
+	VendorID     string `json:"vendor_id"`
+	ProductID    string `json:"product_id"`
+	Manufacturer string `json:"manufacturer,omitempty"`
+	Product      string `json:"product,omitempty"`
+	Serial       string `json:"serial,omitempty"`
+	Speed        string `json:"speed"`
+	Driver       string `json:"-"`
+}
+
+// Label is a short human description for approvals and listings.
+func (d Device) Label() string {
+	name := strings.TrimSpace(d.Manufacturer + " " + d.Product)
+	if name == "" {
+		name = "USB device"
+	}
+	s := fmt.Sprintf("%s (%s:%s", name, d.VendorID, d.ProductID)
+	if d.Serial != "" {
+		s += ", serial " + d.Serial
+	}
+	return s + ", port " + d.BusID + ")"
+}
+
+// DefaultDeny lists devices integral to common USB hosts (Raspberry Pi
+// Ethernet controllers and the Pi 4 VL805 hub).
+var DefaultDeny = []string{"0424:ec00", "0424:7800", "2109:3431"}
+
+type Sysfs struct {
+	Root string
+	// Deny holds "vid:pid" pairs or bus IDs that must never be listed.
+	Deny []string
+}
+
+func (s Sysfs) path(parts ...string) string {
+	return filepath.Join(append([]string{s.Root}, parts...)...)
+}
+
+func (s Sysfs) attr(busID, name string) string {
+	b, err := os.ReadFile(s.path("sys/bus/usb/devices", busID, name))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// Scan returns shareable devices sorted by device ID.
+func (s Sysfs) Scan() ([]Device, error) {
+	entries, err := os.ReadDir(s.path("sys/bus/usb/devices"))
+	if err != nil {
+		return nil, err
+	}
+	deny := map[string]bool{}
+	for _, d := range append(append([]string{}, DefaultDeny...), s.Deny...) {
+		deny[strings.ToLower(d)] = true
+	}
+	var out []Device
+	for _, e := range entries {
+		busID := e.Name()
+		// Root hubs are "usbN"; interfaces contain ':'.
+		if !usbip.ValidBusID(busID) {
+			continue
+		}
+		if s.attr(busID, "bDeviceClass") == "09" {
+			continue // hubs are traversed, never lent
+		}
+		if s.onVHCI(busID) {
+			continue // imported from another USB/IP host; never re-lent
+		}
+		if s.attr(busID, "removable") == "fixed" || s.connectType(busID) == "hardwired" {
+			continue
+		}
+		d := Device{
+			BusID:        busID,
+			VendorID:     strings.ToLower(s.attr(busID, "idVendor")),
+			ProductID:    strings.ToLower(s.attr(busID, "idProduct")),
+			Manufacturer: s.attr(busID, "manufacturer"),
+			Product:      s.attr(busID, "product"),
+			Serial:       s.attr(busID, "serial"),
+			Speed:        s.attr(busID, "speed"),
+			Driver:       s.driver(busID),
+		}
+		if d.VendorID == "" || d.ProductID == "" || deny[d.VendorID+":"+d.ProductID] || deny[busID] {
+			continue
+		}
+		d.ID = DeviceID(d.VendorID, d.ProductID, d.Serial, busID)
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// onVHCI reports whether busID hangs off a USB/IP virtual host controller.
+func (s Sysfs) onVHCI(busID string) bool {
+	target, err := filepath.EvalSymlinks(s.path("sys/bus/usb/devices", busID))
+	return err == nil && strings.Contains(target, "/vhci_hcd.")
+}
+
+// connectType reads the upstream port's connect_type ("hotplug",
+// "hardwired", "not used", "unknown"). The device's "port" link points at the
+// parent hub's port directory.
+func (s Sysfs) connectType(busID string) string {
+	b, err := os.ReadFile(s.path("sys/bus/usb/devices", busID, "port", "connect_type"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func (s Sysfs) driver(busID string) string {
+	target, err := os.Readlink(s.path("sys/bus/usb/devices", busID, "driver"))
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(target)
+}
+
+func sanitize(serial string) string {
+	var b strings.Builder
+	for _, r := range serial {
+		if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if len(s) > 64 {
+		s = s[:64]
+	}
+	return s
+}
+
+// DeviceID is stable across ports when the device has a serial number and
+// falls back to the physical port otherwise.
+func DeviceID(vid, pid, serial, busID string) string {
+	if s := sanitize(serial); s != "" {
+		return vid + "-" + pid + "-" + s
+	}
+	return vid + "-" + pid + "-p" + busID
+}
+
+// ValidDeviceID bounds IDs accepted from agents and Nebartva.
+func ValidDeviceID(id string) bool {
+	if id == "" || len(id) > 96 || strings.Count(id, "-") < 2 {
+		return false
+	}
+	return sanitize(id) == id
+}
+
+// Record builds the usbip_usb_device reply for busID from sysfs.
+func (s Sysfs) Record(busID string) (usbip.Device, error) {
+	if s.attr(busID, "idVendor") == "" {
+		return usbip.Device{}, fmt.Errorf("device %s not present", busID)
+	}
+	hex := func(name string) uint64 { v, _ := strconv.ParseUint(s.attr(busID, name), 16, 16); return v }
+	dec := func(name string) uint64 { v, _ := strconv.ParseUint(s.attr(busID, name), 10, 32); return v }
+	return usbip.Device{
+		Path:  "/sys/devices/" + busID,
+		BusID: busID, BusNum: uint32(dec("busnum")), DevNum: uint32(dec("devnum")),
+		Speed:    SpeedValue(s.attr(busID, "speed")),
+		IDVendor: uint16(hex("idVendor")), IDProduct: uint16(hex("idProduct")), BCDDevice: uint16(hex("bcdDevice")),
+		DeviceClass: uint8(hex("bDeviceClass")), DeviceSubClass: uint8(hex("bDeviceSubClass")),
+		DeviceProtocol: uint8(hex("bDeviceProtocol")), ConfigurationValue: uint8(dec("bConfigurationValue")),
+		NumConfigurations: uint8(dec("bNumConfigurations")), NumInterfaces: uint8(dec("bNumInterfaces")),
+	}, nil
+}
+
+// SpeedValue maps sysfs Mb/s strings to enum usb_device_speed.
+func SpeedValue(sysfs string) uint32 {
+	switch sysfs {
+	case "1.5":
+		return usbip.SpeedLow
+	case "12":
+		return usbip.SpeedFull
+	case "480":
+		return usbip.SpeedHigh
+	case "5000":
+		return usbip.SpeedSuper
+	case "10000", "20000":
+		return 6 // USB_SPEED_SUPER_PLUS
+	}
+	return 0
+}
+
+// Cache holds the latest scan; Refresh is called on uevents.
+type Cache struct {
+	Sysfs   Sysfs
+	mu      sync.Mutex
+	devices map[string]Device
+}
+
+// Refresh rescans sysfs and reports whether the shareable set changed.
+func (c *Cache) Refresh() (bool, error) {
+	list, err := c.Sysfs.Scan()
+	if err != nil {
+		return false, err
+	}
+	next := make(map[string]Device, len(list))
+	for _, d := range list {
+		next[d.ID] = d
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	changed := len(next) != len(c.devices)
+	for id, d := range next {
+		if old, ok := c.devices[id]; !ok || old.BusID != d.BusID {
+			changed = true
+		}
+	}
+	c.devices = next
+	return changed, nil
+}
+
+// Devices returns a copy of the current shareable devices by ID.
+func (c *Cache) Devices() map[string]Device {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]Device, len(c.devices))
+	for k, v := range c.devices {
+		out[k] = v
+	}
+	return out
+}

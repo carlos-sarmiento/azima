@@ -1,0 +1,64 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const host = `
+listen: {http: "127.0.0.1:8740", usbip: "127.0.0.1:8741"}
+state_dir: /var/lib/azima
+nebartva:
+  authority_url: https://nebartva.example.com
+  service_token: sssssssssssssssssssssssssssssssss
+  validation_token: vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
+  timeout: 4s
+workbenches:
+  - agent_id: alice
+    token_sha256: 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08
+usb:
+  deny: ["1-1.3"]
+`
+
+func TestHost(t *testing.T) {
+	h, err := ParseHost([]byte(host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Nebartva.Timeout.Seconds() != 4 || h.WorkbenchTokens()["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] != "alice" {
+		t.Fatalf("%+v", h)
+	}
+	for name, doc := range map[string]string{
+		"unknown field": host + "extra: 1\n",
+		"two docs":      host + "---\n" + host,
+		"bad digest":    strings.Replace(host, "9F86", "ZZ86", 1),
+		"duplicate":     host[:strings.Index(host, "usb:")] + "  - agent_id: alice\n    token_sha256: 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\n",
+	} {
+		if _, err := ParseHost([]byte(doc)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+func TestGuestAndFileMode(t *testing.T) {
+	doc := "api_url: https://azima.example.com\nusbip_address: azima-usbip.example.com:443\ntoken: " + strings.Repeat("t", 40) + "\n"
+	g, err := ParseGuest([]byte(doc))
+	if err != nil || g.RunDir != "/run/azima" {
+		t.Fatalf("%+v %v", g, err)
+	}
+	if _, err := ParseGuest([]byte(strings.Replace(doc, "https", "http", 1))); err == nil {
+		t.Error("plain http accepted")
+	}
+	p := filepath.Join(t.TempDir(), "guest.yaml")
+	os.WriteFile(p, []byte(doc), 0o600)
+	os.Chmod(p, 0o644)
+	if _, err := LoadGuest(t.Context(), Source{File: p}); err == nil {
+		t.Error("world-readable config accepted")
+	}
+	os.Chmod(p, 0o600)
+	if _, err := LoadGuest(t.Context(), Source{File: p}); err != nil {
+		t.Error(err)
+	}
+}

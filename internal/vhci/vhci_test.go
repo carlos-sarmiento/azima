@@ -1,0 +1,50 @@
+package vhci
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/carlos-sarmiento/azima/internal/usbip"
+)
+
+const status = `hub port sta spd dev      sockfd local_busid
+hs  0000 006 003 00010002 000010 2-1
+hs  0001 004 000 00000000 000000 0-0
+ss  0002 004 000 00000000 000000 0-0
+ss  0003 004 000 00000000 000000 0-0
+`
+
+func TestPortsAndAttach(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "sys/devices/platform/vhci_hcd.0")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o644)
+	os.WriteFile(filepath.Join(dir, "attach"), nil, 0o644)
+	c := Controller{Root: root}
+
+	ports, err := c.Ports()
+	if err != nil || len(ports) != 4 || ports[0].Status != PortUsed || ports[0].DevID != 0x10002 {
+		t.Fatalf("%+v %v", ports, err)
+	}
+	n, err := c.Attach(7, usbip.Device{BusNum: 1, DevNum: 9, Speed: usbip.SpeedHigh})
+	if err != nil || n != 1 {
+		t.Fatalf("hs attach: %d %v", n, err)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "attach"))
+	if string(got) != "1 7 65545 3" {
+		t.Fatalf("attach wrote %q", got)
+	}
+	if n, err := c.Attach(7, usbip.Device{Speed: usbip.SpeedSuper}); err != nil || n != 2 {
+		t.Fatalf("ss attach: %d %v", n, err)
+	}
+
+	if ports[0].LocalBusID != "2-1" || ports[1].LocalBusID != "" {
+		t.Fatalf("local bus IDs %+v", ports)
+	}
+	os.MkdirAll(filepath.Join(root, "sys/bus/usb/devices/2-1:1.0/tty/ttyACM0"), 0o755)
+	os.MkdirAll(filepath.Join(root, "sys/bus/usb/devices/2-1:1.2/ttyUSB0"), 0o755)
+	if ttys := c.TTYs("2-1"); len(ttys) != 2 || ttys[0] != "ttyACM0" || ttys[1] != "ttyUSB0" {
+		t.Fatalf("ttys %v", ttys)
+	}
+}

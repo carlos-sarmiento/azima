@@ -1,0 +1,535 @@
+// vmtest runs inside the e2e VM (one kernel plays USB host and workbench).
+// It starts a fake Nebartva authority, a TLS terminator standing in for
+// the TLS proxy, `azima host`, and `azima guest`, then drives the MCP tools and
+// moves bytes between the gadget (/dev/ttyGS0) and the imported device.
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	dir             = "/tmp/e2e"
+	serviceToken    = "service-token-0123456789abcdefghijklmnop"
+	validationToken = "validation-token-0123456789abcdefghijklmn"
+	workbenchToken  = "workbench-token-alice-0123456789abcdefghij"
+	deviceID        = "1d6b-0104-AZIMAE2E"
+	udc             = "/sys/kernel/config/usb_gadget/g1/UDC"
+)
+
+var failures int
+
+func check(name string, ok bool, detail ...any) {
+	if ok {
+		fmt.Printf("PASS %s\n", name)
+		return
+	}
+	failures++
+	fmt.Printf("FAIL %s %v\n", name, detail)
+}
+
+func must(err error) {
+	if err != nil {
+		fmt.Println("FATAL", err)
+		dumpLogs()
+		fmt.Println("E2E RESULT: FAIL")
+		os.Exit(1)
+	}
+}
+
+var hostCmd *exec.Cmd
+
+func dumpLogs() {
+	if hostCmd != nil && hostCmd.Process != nil {
+		hostCmd.Process.Signal(syscall.SIGQUIT) // goroutine dump into host.log
+		time.Sleep(time.Second)
+		b, _ := os.ReadFile(filepath.Join(dir, "host.log"))
+		if i := strings.Index(string(b), "goroutine "); i >= 0 {
+			for _, g := range strings.Split(string(b[i:]), "\n\n") {
+				if strings.Contains(g, "azima/internal") {
+					fmt.Println("----- host goroutine\n" + g)
+				}
+			}
+		}
+	}
+	for _, f := range []string{"host.log", "guest.log"} {
+		b, _ := os.ReadFile(filepath.Join(dir, f))
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		if len(lines) > 40 {
+			lines = lines[len(lines)-40:]
+		}
+		fmt.Printf("----- %s (tail)\n%s\n", f, strings.Join(lines, "\n"))
+	}
+}
+
+// ---- certificates
+
+func certs() (tls.Certificate, *x509.CertPool) {
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "e2e CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	ca, _ := x509.ParseCertificate(caDER)
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), DNSNames: []string{"azima.test", "azima-usbip.test", "nebartva.test"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	must(os.WriteFile(filepath.Join(dir, "ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644))
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+// ---- fake Nebartva
+
+type grant struct {
+	id, agent, typ, payload string
+	expires                 int64
+	revoked                 bool
+}
+
+type authority struct {
+	mu     sync.Mutex
+	grants map[string]*grant
+	down   bool
+	n      int
+}
+
+func (a *authority) grant(agent, typ string, payload map[string]string, ttl time.Duration) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.n++
+	b, _ := json.Marshal(payload)
+	g := &grant{id: fmt.Sprintf("grant-%d", a.n), agent: agent, typ: typ, payload: string(b)}
+	if ttl > 0 {
+		g.expires = time.Now().Add(ttl).Unix()
+	}
+	a.grants[g.id] = g
+	return g.id
+}
+
+func (a *authority) revoke(id string) {
+	a.mu.Lock()
+	a.grants[id].revoked = true
+	a.mu.Unlock()
+}
+
+func (a *authority) setDown(down bool) {
+	a.mu.Lock()
+	a.down = down
+	a.mu.Unlock()
+}
+
+func agentOf(attestation string) string {
+	claims := func(tok string) map[string]any {
+		parts := strings.Split(tok, ".")
+		if len(parts) != 3 {
+			return nil
+		}
+		b, _ := base64.RawURLEncoding.DecodeString(parts[1])
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		return m
+	}
+	outer := claims(attestation)
+	inner := claims(fmt.Sprint(outer["assertion"]))
+	return fmt.Sprint(inner["agent_id"])
+}
+
+func (a *authority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+serviceToken {
+		http.Error(w, "bad service token", 401)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	now := time.Now().Unix()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.down {
+		http.Error(w, "down", 503)
+		return
+	}
+	switch {
+	case r.URL.Path == "/v1/request-authenticate":
+		var in struct {
+			Attestation string `json:"request_attestation"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		fmt.Fprintf(w, `{"version":"nebartva.request-authentication.v1","authenticated":true,"agent_id":%q,"expires_at":%d,"retry":false}`, agentOf(in.Attestation), now+60)
+	case r.URL.Path == "/v1/request-authorize":
+		var in struct {
+			Attestation string `json:"request_attestation"`
+			Capability  struct {
+				Type    string            `json:"type"`
+				Payload map[string]string `json:"payload"`
+			} `json:"capability"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		agent := agentOf(in.Attestation)
+		payload, _ := json.Marshal(in.Capability.Payload)
+		for _, g := range a.grants {
+			if g.agent == agent && g.typ == in.Capability.Type && g.payload == string(payload) && !g.revoked && (g.expires == 0 || g.expires > now) {
+				exp := "null"
+				if g.expires != 0 {
+					exp = fmt.Sprint(g.expires)
+				}
+				fmt.Fprintf(w, `{"version":"nebartva.request-authorization.v1","allowed":true,"grant_id":%q,"scope":"agent","expires_at":%s,"correlation_id":"c","retry":false}`, g.id, exp)
+				return
+			}
+		}
+		fmt.Fprint(w, `{"version":"nebartva.request-authorization.v1","allowed":false,"reason":"grant_required","expires_at":null,"correlation_id":"c","retry":false}`)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/grants/"):
+		g, ok := a.grants[strings.TrimPrefix(r.URL.Path, "/v1/grants/")]
+		if !ok {
+			http.Error(w, `{"error":"grant_not_found"}`, 404)
+			return
+		}
+		active := !g.revoked && (g.expires == 0 || g.expires > now)
+		revoked := "null"
+		if g.revoked {
+			revoked = fmt.Sprint(now)
+		}
+		fmt.Fprintf(w, `{"grant_id":%q,"active":%v,"expires_at":%d,"revoked_at":%s}`, g.id, active, g.expires, revoked)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// ---- TLS proxy stand-in
+
+func terminator(cert tls.Certificate) {
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	api, _ := url.Parse("http://127.0.0.1:8740")
+	proxy := httputil.NewSingleHostReverseProxy(api)
+	go func() {
+		srv := &http.Server{Addr: "127.0.0.1:8443", Handler: proxy, TLSConfig: cfg}
+		must(srv.ListenAndServeTLS("", ""))
+	}()
+	ln, err := tls.Listen("tcp", "127.0.0.1:8444", cfg)
+	must(err)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				b, err := net.Dial("tcp", "127.0.0.1:8741")
+				if err != nil {
+					c.Close()
+					return
+				}
+				go func() { io.Copy(b, c); b.Close() }()
+				io.Copy(c, b)
+				c.Close()
+			}()
+		}
+	}()
+}
+
+// ---- MCP client
+
+var client *http.Client
+
+func attestation(agent string) string {
+	enc := func(v any) string {
+		b, _ := json.Marshal(v)
+		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
+	}
+	return enc(map[string]any{"version": "nebartva.request-attestation.v1", "aud": "azima", "assertion": enc(map[string]string{"version": "nebartva.local-session.v1", "aud": "nebartva-local-signer", "agent_id": agent})})
+}
+
+// tool returns the HTTP status, the structured result (on success), and
+// the error text (tool error or HTTP body).
+func tool(agent, name string, args map[string]any) (int, map[string]any, string) {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}})
+	req, _ := http.NewRequest("POST", "https://azima.test:8443/mcp", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Nebartva-Request", attestation(agent))
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err.Error()
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return resp.StatusCode, nil, string(raw)
+	}
+	var out struct {
+		Result struct {
+			IsError           bool             `json:"isError"`
+			Content           []map[string]any `json:"content"`
+			StructuredContent map[string]any   `json:"structuredContent"`
+		} `json:"result"`
+	}
+	json.Unmarshal(raw, &out)
+	if out.Result.IsError {
+		return 200, nil, fmt.Sprint(out.Result.Content[0]["text"])
+	}
+	return 200, out.Result.StructuredContent, ""
+}
+
+func heldBy(agent string) (string, string) {
+	_, res, _ := tool(agent, "list_devices", map[string]any{})
+	for _, d := range asList(res["devices"]) {
+		m := d.(map[string]any)
+		if m["device_id"] == deviceID {
+			if h, ok := m["held_by"].(map[string]any); ok {
+				return fmt.Sprint(h["agent_id"]), fmt.Sprint(h["state"])
+			}
+			return "", "free"
+		}
+	}
+	return "", "missing"
+}
+
+func asList(v any) []any { l, _ := v.([]any); return l }
+
+// ---- workbench status and serial I/O
+
+type status struct {
+	Attachments []struct {
+		DeviceID string   `json:"device_id"`
+		State    string   `json:"state"`
+		TTYs     []string `json:"ttys"`
+	} `json:"attachments"`
+}
+
+func guestTTY() string {
+	b, err := os.ReadFile("/run/azima/status.json")
+	if err != nil {
+		return ""
+	}
+	var s status
+	json.Unmarshal(b, &s)
+	for _, a := range s.Attachments {
+		if a.DeviceID == deviceID && len(a.TTYs) > 0 {
+			if _, err := os.Stat(a.TTYs[0]); err == nil {
+				return a.TTYs[0]
+			}
+		}
+	}
+	return ""
+}
+
+func guestAttachments() int {
+	b, _ := os.ReadFile("/run/azima/status.json")
+	var s status
+	json.Unmarshal(b, &s)
+	return len(s.Attachments)
+}
+
+func waitFor(timeout time.Duration, cond func() bool) bool {
+	for end := time.Now().Add(timeout); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+	}
+	return false
+}
+
+func raw(dev string) *os.File {
+	exec.Command("stty", "-F", dev, "raw", "-echo", "-echoe", "-echok", "-icanon", "-opost").Run()
+	f, err := os.OpenFile(dev, os.O_RDWR|0x100 /* O_NOCTTY */, 0)
+	if err != nil {
+		return nil
+	}
+	return f
+}
+
+// echo writes msg on one tty and expects it on the other.
+func echo(from, to, msg string) error {
+	src, dst := raw(from), raw(to)
+	if src == nil || dst == nil {
+		return fmt.Errorf("cannot open %s or %s", from, to)
+	}
+	defer src.Close()
+	defer dst.Close()
+	got := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 0, len(msg))
+		one := make([]byte, 64)
+		dst.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for len(buf) < len(msg) {
+			n, err := dst.Read(one)
+			if err != nil {
+				break
+			}
+			buf = append(buf, one[:n]...)
+		}
+		got <- string(buf)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if _, err := src.Write([]byte(msg)); err != nil {
+		return err
+	}
+	if s := <-got; s != msg {
+		return fmt.Errorf("read %q, want %q", s, msg)
+	}
+	return nil
+}
+
+func serialWorks(tag string) error {
+	tty := guestTTY()
+	if tty == "" {
+		return fmt.Errorf("no guest tty")
+	}
+	if err := echo(tty, "/dev/ttyGS0", "to-device-"+tag); err != nil {
+		return err
+	}
+	return echo("/dev/ttyGS0", tty, "from-device-"+tag)
+}
+
+// ---- processes
+
+func start(name string, args ...string) *exec.Cmd {
+	logf, err := os.Create(filepath.Join(dir, name+".log"))
+	must(err)
+	cmd := exec.Command("/azima", args...)
+	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+filepath.Join(dir, "ca.pem"))
+	must(cmd.Start())
+	return cmd
+}
+
+func main() {
+	must(os.MkdirAll(dir, 0o700))
+	cert, pool := certs()
+	client = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	auth := &authority{grants: map[string]*grant{}}
+	go func() {
+		srv := &http.Server{Addr: "127.0.0.1:9443", Handler: auth, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
+		must(srv.ListenAndServeTLS("", ""))
+	}()
+	terminator(cert)
+
+	sum := sha256.Sum256([]byte(workbenchToken))
+	hostCfg := fmt.Sprintf(`listen: {http: "127.0.0.1:8740", usbip: "127.0.0.1:8741"}
+state_dir: %s/state
+nebartva:
+  authority_url: https://nebartva.test:9443
+  service_token: %s
+  validation_token: %s
+workbenches:
+  - {agent_id: alice, token_sha256: %s}
+`, dir, serviceToken, validationToken, hex.EncodeToString(sum[:]))
+	guestCfg := fmt.Sprintf("api_url: https://azima.test:8443\nusbip_address: azima-usbip.test:8444\ntoken: %s\nca_file: %s/ca.pem\n", workbenchToken, dir)
+	must(os.WriteFile(filepath.Join(dir, "host.yaml"), []byte(hostCfg), 0o600))
+	must(os.WriteFile(filepath.Join(dir, "guest.yaml"), []byte(guestCfg), 0o600))
+	hostCmd = start("host", "host", "--config", filepath.Join(dir, "host.yaml"))
+	start("guest", "guest", "--config", filepath.Join(dir, "guest.yaml"))
+	must(func() error {
+		if !waitFor(10*time.Second, func() bool {
+			resp, err := client.Get("https://azima.test:8443/health")
+			if err == nil {
+				resp.Body.Close()
+			}
+			return err == nil && resp.StatusCode == 200
+		}) {
+			return fmt.Errorf("host never became healthy")
+		}
+		return nil
+	}())
+
+	dev := map[string]any{"device_id": deviceID}
+
+	code, _, body := tool("alice", "list_devices", map[string]any{})
+	check("list requires usb.list grant", code == 403 && strings.Contains(body, "usb.list"), code, body)
+	auth.grant("alice", "usb.list", map[string]string{"resource": "azima"}, 0)
+	auth.grant("carol", "usb.list", map[string]string{"resource": "azima"}, 0)
+	who, state := heldBy("alice")
+	check("gadget listed and free", who == "" && state == "free", who, state)
+
+	code, _, body = tool("alice", "attach_device", dev)
+	check("attach requires usb.device grant", code == 403 && strings.Contains(body, deviceID), code, body)
+
+	g1 := auth.grant("alice", "usb.device", map[string]string{"device": deviceID}, time.Hour)
+	code, res, body := tool("alice", "attach_device", dev)
+	check("attach with grant", code == 200 && res != nil, code, body)
+	check("workbench gets a tty", waitFor(15*time.Second, func() bool { return guestTTY() != "" }), guestTTY())
+	check("tty link published", func() bool {
+		m, _ := filepath.Glob("/run/azima/dev/" + deviceID + "/tty*")
+		return len(m) == 1
+	}())
+	err := serialWorks("1")
+	check("bytes flow both ways", err == nil, err)
+	who, state = heldBy("carol")
+	check("other agent sees holder", who == "alice" && state == "connected", who, state)
+	auth.grant("carol", "usb.device", map[string]string{"device": deviceID}, time.Hour)
+	_, _, body = tool("carol", "attach_device", dev)
+	check("other agent cannot take it", strings.Contains(body, "held by agent alice"), body)
+
+	// Replug: the board re-enumerates (as an ESP32 does entering its bootloader).
+	must(os.WriteFile(udc, []byte("\n"), 0))
+	time.Sleep(time.Second)
+	must(os.WriteFile(udc, []byte("dummy_udc.0"), 0))
+	check("reconnects after re-enumeration", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2") == nil }))
+
+	auth.setDown(true)
+	time.Sleep(12 * time.Second)
+	err = serialWorks("3")
+	check("authority outage within tolerance keeps the device", err == nil, err)
+	auth.setDown(false)
+
+	_, _, body = tool("alice", "release_device", dev)
+	check("release", body == "", body)
+	check("release detaches the workbench", waitFor(5*time.Second, func() bool { return guestAttachments() == 0 && guestTTY() == "" }))
+	code, _, body = tool("alice", "attach_device", dev)
+	check("reattach under the same grant", code == 200 && body == "", code, body)
+	check("reattached device works", waitFor(15*time.Second, func() bool { return guestTTY() != "" && serialWorks("4") == nil }))
+
+	start := time.Now()
+	auth.revoke(g1)
+	check("revoked grant disconnects within one check", waitFor(10*time.Second, func() bool { return guestAttachments() == 0 }), time.Since(start))
+	who, _ = heldBy("carol")
+	check("revocation frees the device", who == "", who)
+
+	g2 := auth.grant("alice", "usb.device", map[string]string{"device": deviceID}, time.Hour)
+	tool("alice", "attach_device", dev)
+	waitFor(15*time.Second, func() bool { return guestTTY() != "" })
+	auth.revoke(g2) // Nebartva revokes, then pushes
+	req, _ := http.NewRequest("POST", "https://azima.test:8443/nebartva/revocations", strings.NewReader(fmt.Sprintf(`{"grant_id":%q,"revoked_at":%d,"reason":"released_by_agent"}`, g2, time.Now().Unix())))
+	req.Header.Set("Authorization", "Bearer "+validationToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	check("revocation push accepted", err == nil && resp.StatusCode == 204)
+	start = time.Now()
+	check("revocation push disconnects immediately", waitFor(3*time.Second, func() bool { return guestAttachments() == 0 }), time.Since(start))
+
+	auth.grant("alice", "usb.device", map[string]string{"device": deviceID}, 20*time.Second)
+	tool("alice", "attach_device", dev)
+	check("short grant attaches", waitFor(15*time.Second, func() bool { return guestTTY() != "" }))
+	check("expiry disconnects at the deadline", waitFor(25*time.Second, func() bool { return guestAttachments() == 0 }))
+	code, _, body = tool("carol", "attach_device", dev)
+	check("device free for the next agent", code == 200 && body == "", code, body)
+
+	if failures > 0 {
+		dumpLogs()
+		fmt.Printf("E2E RESULT: FAIL (%d)\n", failures)
+		os.Exit(1)
+	}
+	fmt.Println("E2E RESULT: PASS")
+}
