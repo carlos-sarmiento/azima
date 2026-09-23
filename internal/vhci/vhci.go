@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -186,4 +187,37 @@ func (c Controller) Nodes(localBusID string) []string {
 	})
 	sort.Strings(out)
 	return out
+}
+
+var scsiHost = regexp.MustCompile(`^host[0-9]+$`)
+
+// SCSIHosts lists the SCSI hosts ("host1") a device attached as localBusID
+// registered, such as a usb-storage drive's.
+func (c Controller) SCSIHosts(localBusID string) []string {
+	if !usbip.ValidBusID(localBusID) {
+		return nil
+	}
+	root, err := filepath.EvalSymlinks(filepath.Join(c.Root, "sys/bus/usb/devices", localBusID))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() && scsiHost.MatchString(d.Name()) {
+			out = append(out, d.Name())
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	return out
+}
+
+// ScanSCSIHost asks the kernel to scan host for devices. Kata boots its
+// guests with scsi_mod.scan=none (it hot-plugs its own virtio-scsi disks), so
+// a borrowed USB drive's host is never scanned on its own.
+func (c Controller) ScanSCSIHost(host string) error {
+	if !scsiHost.MatchString(host) {
+		return fmt.Errorf("invalid SCSI host %q", host)
+	}
+	return os.WriteFile(filepath.Join(c.Root, "sys/class/scsi_host", host, "scan"), []byte("- - -"), 0)
 }

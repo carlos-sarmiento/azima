@@ -110,3 +110,28 @@ ss  0003 004 000 00000000 000000 0-0
 		t.Fatalf("settled port not reused: %d %v", n, err)
 	}
 }
+
+func TestSCSIHostsAndScan(t *testing.T) {
+	root := t.TempDir()
+	dev := filepath.Join(root, "sys/devices/platform/vhci_hcd.0/usb2/2-1")
+	os.MkdirAll(filepath.Join(dev, "2-1:1.0/host1/target1:0:0"), 0o755)
+	os.MkdirAll(filepath.Join(root, "sys/bus/usb/devices"), 0o755)
+	os.Symlink(dev, filepath.Join(root, "sys/bus/usb/devices/2-1"))
+	scan := filepath.Join(root, "sys/class/scsi_host/host1/scan")
+	os.MkdirAll(filepath.Dir(scan), 0o755)
+	os.WriteFile(scan, nil, 0o644)
+	c := Controller{Root: root}
+
+	if hosts := c.SCSIHosts("2-1"); len(hosts) != 1 || hosts[0] != "host1" {
+		t.Fatalf("hosts %v", hosts)
+	}
+	if err := c.ScanSCSIHost("host1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(scan); string(got) != "- - -" {
+		t.Fatalf("scan wrote %q", got)
+	}
+	if err := c.ScanSCSIHost("../host1"); err == nil {
+		t.Fatal("invalid host name accepted")
+	}
+}

@@ -8,6 +8,7 @@ cp /work/out/azima $R/azima; cp /work/out/vmtest $R/vmtest
 INIT=/work/init.sh; [ "$E2E_MODE" = smoke ] && INIT=/work/smoke-init.sh
 cp $INIT $R/init; chmod +x $R/init
 : > $R/modules.order
+# scsi_mod.scan=none as in Kata guests, so the guest must scan borrowed drives.
 APPEND=""
 if [ -f /work/kernel/vmlinux-azima ]; then
   KERNEL=/work/kernel/vmlinux-azima  # Built-in drivers, no modules.
@@ -26,4 +27,4 @@ fi
 (cd $R && find . | cpio -o -H newc --quiet | gzip) > /tmp/initrd.gz
 ACCEL="-enable-kvm -cpu host"; [ -w /dev/kvm ] || ACCEL="-accel tcg"
 timeout 600 qemu-system-x86_64 $ACCEL -M q35 -m 1024 -smp 2 -nographic -no-reboot \
-  -kernel $KERNEL -initrd /tmp/initrd.gz -append "console=ttyS0 quiet loglevel=1 panic=-1 rdinit=/init $APPEND"
+  -kernel $KERNEL -initrd /tmp/initrd.gz -append "console=ttyS0 quiet loglevel=1 panic=-1 rdinit=/init scsi_mod.scan=none $APPEND"

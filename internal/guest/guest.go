@@ -315,9 +315,20 @@ func (g *Guest) detach(port int, devID uint32) {
 // teardown.
 func (g *Guest) watchNodes(ctx context.Context, s *session) {
 	var shared []string
+	scanned := map[string]bool{}
 	for start := time.Now(); ctx.Err() == nil; {
 		p, err := g.vhci.Port(s.vhciPort)
 		if err == nil && p.LocalBusID != "" {
+			for _, host := range g.vhci.SCSIHosts(p.LocalBusID) {
+				if !scanned[host] {
+					scanned[host] = true
+					go func() {
+						if err := g.vhci.ScanSCSIHost(host); err != nil {
+							g.log.Warn("scsi scan", "host", host, "error", err)
+						}
+					}()
+				}
+			}
 			var present []string
 			for _, n := range g.vhci.Nodes(p.LocalBusID) {
 				if _, err := os.Stat(filepath.Join(g.cfg.DevDir, n)); err == nil {
