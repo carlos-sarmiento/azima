@@ -114,9 +114,11 @@ ssh wrapper shims are bypassed.
 ## Development
 
 ```sh
-make check   # gofmt, vet, race tests, release-policy tests
-make e2e     # boots a QEMU VM and exercises the real kernel path
-make release # linux amd64/arm64 archives plus SHA256SUMS in dist/
+make check       # gofmt, vet, race tests, release-policy tests
+make e2e         # boots a QEMU VM and exercises the real kernel path
+make kernel      # the Kata guest kernel into dist/stage-kernel
+make kernel-test # smoke-boots that kernel, then the e2e on its tree
+make release     # linux amd64/arm64 archives plus SHA256SUMS in dist/
 ```
 
 The e2e VM uses one kernel as both USB host and workbench: a configfs ACM
@@ -133,6 +135,15 @@ the Kata guest kernel archive (`azima-kata-kernel_<version>_amd64.tar.gz`,
 built from `kernel/`), and `SHA256SUMS`.
 
 Kata's own guest kernels have no USB support. `kernel/` pins Kata's shipped
-config for one Kata release and adds `kernel/usbip.conf`; the build fails if
-any requested option is dropped. Keeping that pin current is a
-follow-up.
+config for one Kata release (`kata-<kata>-config-<kernel>`) and adds
+`kernel/usbip.conf`; the build fails if any requested option is dropped. The
+kernel archive's `kata-version` file names that Kata release, and a
+deployment can install exactly it, so runtime and kernel move
+together.
+
+Every release boots the shipped kernel to check its USB/IP client and serial
+drivers, then runs the full e2e on the same kernel tree plus the test-only
+gadget options in `kernel/e2e.conf`. The release workflow also runs weekly
+and on dispatch: when Kata publishes a new release, it pins that release's
+config, builds and tests the kernel, commits the pin with a new `VERSION`, and
+publishes the release from the same run.

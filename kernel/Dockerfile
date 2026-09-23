@@ -1,11 +1,20 @@
 # Builds the Kata guest kernel with Azima's USB/IP fragment. Export with
-#   docker build --output type=local,dest=<dir> kernel/
+#   scripts/build-kernel.sh kernel <dir>   (the shipped kernel)
+#   scripts/build-kernel.sh e2e <dir>      (plus the e2e VM's test options)
 FROM debian:trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev xz-utils curl ca-certificates cpio python3 && rm -rf /var/lib/apt/lists/*
-ARG KERNEL_VERSION=6.18.35
-RUN mkdir -p /src/linux && curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz" | tar -xJ -C /src/linux --strip-components=1
+ARG KERNEL_VERSION
+RUN test -n "$KERNEL_VERSION" && mkdir -p /src/linux && curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/linux-${KERNEL_VERSION}.tar.xz" | tar -xJ -C /src/linux --strip-components=1
 COPY build.sh usbip.conf kata-*-config-* /work/
-RUN sh /work/build.sh
+RUN sh /work/build.sh /out /work/usbip.conf
 
-FROM scratch
+# Rebuilds the same tree incrementally, so only the added drivers compile.
+FROM build AS build-e2e
+COPY e2e.conf /work/
+RUN sh /work/build.sh /out /work/usbip.conf /work/e2e.conf
+
+FROM scratch AS e2e
+COPY --from=build-e2e /out/ /
+
+FROM scratch AS kernel
 COPY --from=build /out/ /
