@@ -14,7 +14,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlos-sarmiento/azima/internal/claims"
@@ -28,7 +30,7 @@ const skillURI = "skill://azima/SKILL.md"
 var skill []byte
 
 type Authorizer interface {
-	Authorize(ctx context.Context, r *http.Request, body []byte, capability, deviceID string) (nebartva.Decision, int)
+	Authorize(ctx context.Context, r *http.Request, body []byte, capability, port string) (nebartva.Decision, int)
 	AuthenticateIdentity(ctx context.Context, r *http.Request, body []byte) (nebartva.Decision, int)
 }
 
@@ -40,8 +42,10 @@ type Server struct {
 	Auth      Authorizer
 	Inventory Inventory
 	Claims    *claims.Manager
-	Version   string
-	Log       *slog.Logger
+	// Ports lists the configured port names in display order.
+	Ports   []string
+	Version string
+	Log     *slog.Logger
 }
 
 type request struct {
@@ -78,22 +82,22 @@ func write(w http.ResponseWriter, v response) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func deviceArg(call toolCall) (string, bool) {
-	id, _ := call.Arguments["device_id"].(string)
-	return id, hostusb.ValidDeviceID(id) && len(call.Arguments) == 1
+func (s *Server) portArg(call toolCall) (string, bool) {
+	port, _ := call.Arguments["port"].(string)
+	return port, len(call.Arguments) == 1 && slices.Contains(s.Ports, port)
 }
 
 // capability classifies every executable tool; unknown tools get nothing.
-func capability(call toolCall) (cap string, deviceID string, ok bool) {
+func (s *Server) capability(call toolCall) (cap string, port string, ok bool) {
 	switch call.Name {
-	case "list_devices":
+	case "list_ports":
 		return nebartva.CapList, "", len(call.Arguments) == 0
-	case "attach_device":
-		id, ok := deviceArg(call)
-		return nebartva.CapDevice, id, ok
-	case "release_device":
-		id, ok := deviceArg(call)
-		return "", id, ok // identity plus ownership
+	case "attach_port":
+		port, ok := s.portArg(call)
+		return nebartva.CapPort, port, ok
+	case "release_port":
+		port, ok := s.portArg(call)
+		return "", port, ok // identity plus ownership
 	}
 	return "", "", false
 }
@@ -121,21 +125,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "initialize", "tools/list", "skills/list", "resources/read", "ping", "notifications/initialized":
 		decision, status = s.Auth.AuthenticateIdentity(r.Context(), r, body)
 	case "tools/call":
-		cap, deviceID, ok := "", "", false
+		cap, port, ok := "", "", false
 		if json.Unmarshal(req.Params, &call) == nil {
-			cap, deviceID, ok = capability(call)
+			cap, port, ok = s.capability(call)
 		}
 		if !ok {
-			write(w, response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "unknown tool or invalid arguments"}})
+			msg := "unknown tool or invalid arguments"
+			if call.Name == "attach_port" || call.Name == "release_port" {
+				msg = "unknown port; the Azima host's ports are " + strings.Join(s.Ports, ", ")
+			}
+			write(w, response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: msg}})
 			return
 		}
 		if cap == "" {
 			decision, status = s.Auth.AuthenticateIdentity(r.Context(), r, body)
 		} else {
-			decision, status = s.Auth.Authorize(r.Context(), r, body, cap, deviceID)
+			decision, status = s.Auth.Authorize(r.Context(), r, body, cap, port)
 		}
 		if status == http.StatusForbidden {
-			payload, _ := json.Marshal(nebartva.Payload(cap, deviceID))
+			payload, _ := json.Marshal(nebartva.Payload(cap, port))
 			http.Error(w, fmt.Sprintf("Nebartva grant required: type %s, payload %s, service %s, scope agent", cap, payload, nebartva.ServiceID), status)
 			return
 		}
@@ -158,7 +166,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "initialize":
 		result = s.initialize(req.Params)
 	case "tools/list":
-		result = map[string]any{"tools": tools()}
+		result = map[string]any{"tools": s.tools()}
 	case "skills/list":
 		result = skillsList()
 	case "resources/read":
@@ -192,63 +200,59 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	write(w, response{JSONRPC: "2.0", ID: req.ID, Result: result})
 }
 
-type deviceView struct {
-	hostusb.Device
-	Present bool           `json:"present"`
-	HeldBy  *claims.Holder `json:"held_by,omitempty"`
+type portView struct {
+	Port    string           `json:"port"`
+	Devices []hostusb.Device `json:"devices"`
+	HeldBy  *claims.Holder   `json:"held_by,omitempty"`
 }
 
 func (s *Server) call(d nebartva.Decision, call toolCall) (any, error) {
 	agent := d.AgentID
 	switch call.Name {
-	case "list_devices":
+	case "list_ports":
 		devices := s.Inventory.Devices()
 		holders := s.Claims.Holders(agent)
-		var out []deviceView
-		for id, dev := range devices {
-			v := deviceView{Device: dev, Present: true}
-			if h, ok := holders[id]; ok {
+		out := make([]portView, 0, len(s.Ports))
+		for _, port := range s.Ports {
+			v := portView{Port: port, Devices: []hostusb.Device{}}
+			for _, dev := range devices {
+				if dev.Port == port {
+					v.Devices = append(v.Devices, dev)
+				}
+			}
+			sort.Slice(v.Devices, func(i, j int) bool { return v.Devices[i].BusID < v.Devices[j].BusID })
+			if h, ok := holders[port]; ok {
 				v.HeldBy = &h
 			}
 			out = append(out, v)
 		}
-		for id, h := range holders {
-			if _, ok := devices[id]; !ok {
-				h := h
-				out = append(out, deviceView{Device: hostusb.Device{ID: id}, HeldBy: &h})
-			}
-		}
-		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-		if out == nil {
-			out = []deviceView{}
-		}
-		return map[string]any{"devices": out}, nil
-	case "attach_device":
-		id, _ := deviceArg(call)
+		return map[string]any{"ports": out}, nil
+	case "attach_port":
+		port, _ := s.portArg(call)
 		if d.ExpiresAt == nil {
-			return nil, &toolError{"device grants must be finite"}
+			return nil, &toolError{"port grants must be finite"}
 		}
-		c, err := s.Claims.Claim(agent, id, d.GrantID, *d.ExpiresAt)
+		c, err := s.Claims.Claim(agent, port, d.GrantID, *d.ExpiresAt)
 		var held *claims.HeldError
 		switch {
 		case errors.As(err, &held):
-			return nil, &toolError{held.Error() + ". Ask that agent to call release_device, or pick another device."}
-		case errors.Is(err, claims.ErrNotPresent), errors.Is(err, claims.ErrGrantExpired):
+			return nil, &toolError{held.Error() + ". Ask that agent to call release_port, or pick another port."}
+		case errors.Is(err, claims.ErrUnknownPort), errors.Is(err, claims.ErrGrantExpired):
 			return nil, &toolError{err.Error()}
 		case err != nil:
 			return nil, err
 		}
 		return map[string]any{
-			"device_id":        id,
+			"port":             port,
 			"grant_expires_at": c.GrantExpiresAt.UTC().Format(time.RFC3339),
-			"workbench":        fmt.Sprintf("Your workbench attaches the device within seconds. Run `azima status` in your workbench to see its tty (also linked at /run/azima/dev/%s/).", id),
+			"workbench":        fmt.Sprintf("Your workbench attaches everything on the %s port within seconds, including devices plugged in later. Run `workbench status` to see each device's tty (for example /dev/ttyACM0; also linked at /run/azima/dev/%s/).", port, port),
 		}, nil
-	case "release_device":
-		id, _ := deviceArg(call)
-		if err := s.Claims.Release(agent, id); err != nil {
+	case "release_port":
+		port, _ := s.portArg(call)
+		if err := s.Claims.Release(agent, port); err != nil {
 			return nil, &toolError{err.Error()}
 		}
-		return map[string]any{"device_id": id, "released": true, "note": "Your Nebartva grant is unchanged; attach_device works again until it expires. Release the grant itself with Nebartva release_grant when you no longer need it."}, nil
+		return map[string]any{"port": port, "released": true, "note": "Your Nebartva grant is unchanged; attach_port works again until it expires. Release the grant itself with Nebartva release_grant when you no longer need it."}, nil
 	}
 	return nil, &toolError{"unknown tool"}
 }
@@ -284,15 +288,15 @@ func skillsList() map[string]any {
 	}
 }
 
-func tools() []map[string]any {
-	device := map[string]any{
-		"type": "object", "additionalProperties": false, "required": []string{"device_id"},
-		"properties": map[string]any{"device_id": map[string]any{"type": "string", "description": "device_id from list_devices"}},
+func (s *Server) tools() []map[string]any {
+	port := map[string]any{
+		"type": "object", "additionalProperties": false, "required": []string{"port"},
+		"properties": map[string]any{"port": map[string]any{"type": "string", "enum": s.Ports, "description": "port name from list_ports"}},
 	}
 	return []map[string]any{
-		{"name": "list_devices", "description": "List USB devices the Azima host can lend, including devices held by other agents (held_by). Needs a usb.list grant.", "inputSchema": map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}},
-		{"name": "attach_device", "description": "Claim a device and attach it to your workbench. Needs a finite usb.device grant for that device (5 minutes to 72 hours). While the grant lasts you may attach and release as often as you like.", "inputSchema": device},
-		{"name": "release_device", "description": "Detach a device you hold and let other agents claim it. Does not release your Nebartva grant.", "inputSchema": device},
+		{"name": "list_ports", "description": "List the Azima host's USB ports, the devices plugged into each, and who holds them (held_by). Needs a usb.list grant.", "inputSchema": map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}},
+		{"name": "attach_port", "description": "Claim a USB port and attach everything plugged into it (now or later, including devices behind a hub) to your workbench. Needs a finite usb.port grant for that port (5 minutes to 72 hours). While the grant lasts you may attach and release as often as you like.", "inputSchema": port},
+		{"name": "release_port", "description": "Detach a port you hold and let other agents claim it. Does not release your Nebartva grant.", "inputSchema": port},
 	}
 }
 

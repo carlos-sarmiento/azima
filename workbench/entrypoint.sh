@@ -45,7 +45,7 @@ fi
 
 /usr/sbin/sshd -D -e &
 sshd_pid=$!
-azima guest --config /run/azima/guest.yaml --sysfs-root /run/azima/root --dev-dir /run/azima/devtmpfs &
+azima guest --config /run/azima/guest.yaml --sysfs-root /run/azima/root --dev-dir /run/azima/devtmpfs --tty-link-dir /dev &
 guest_pid=$!
 # Only the two services decide the container's life; the apt job may end first.
 wait -n "$sshd_pid" "$guest_pid"

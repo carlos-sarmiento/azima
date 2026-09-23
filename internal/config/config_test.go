@@ -20,6 +20,9 @@ workbenches:
     token_sha256: 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08
 usb:
   deny: ["1-1.3"]
+  ports:
+    upper-blue: ["1-1.1", "2-1"]
+    lower-black: ["1-1.4"]
 `
 
 func TestHost(t *testing.T) {
@@ -27,14 +30,19 @@ func TestHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.Nebartva.Timeout.Seconds() != 4 || h.WorkbenchTokens()["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] != "alice" {
+	if h.Nebartva.Timeout.Seconds() != 4 || h.WorkbenchTokens()["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] != "alice" || len(h.USB.Ports["upper-blue"]) != 2 {
 		t.Fatalf("%+v", h)
 	}
 	for name, doc := range map[string]string{
 		"unknown field": host + "extra: 1\n",
 		"two docs":      host + "---\n" + host,
 		"bad digest":    strings.Replace(host, "9F86", "ZZ86", 1),
-		"duplicate":     host[:strings.Index(host, "usb:")] + "  - agent_id: alice\n    token_sha256: 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\n",
+		"duplicate":     strings.Replace(host, "usb:", "  - agent_id: alice\n    token_sha256: 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\nusb:", 1),
+		"no ports":      host[:strings.Index(host, "  ports:")],
+		"shared bus ID": strings.Replace(host, `["1-1.4"]`, `["1-1.1"]`, 1),
+		"nested port":   strings.Replace(host, `["1-1.4"]`, `["1-1.1.2"]`, 1),
+		"bad name":      strings.Replace(host, "lower-black:", "Lower Black:", 1),
+		"bad bus ID":    strings.Replace(host, `["1-1.4"]`, `["usb1"]`, 1),
 	} {
 		if _, err := ParseHost([]byte(doc)); err == nil {
 			t.Errorf("%s accepted", name)

@@ -48,15 +48,16 @@ type grants struct{}
 func (grants) GrantActive(context.Context, string) (bool, error) { return true, nil }
 
 func server(t *testing.T) *Server {
-	devices := inv{"303a-1001-X": {ID: "303a-1001-X", BusID: "1-1.1", VendorID: "303a", ProductID: "1001", Speed: "12"}}
+	devices := inv{"303a-1001-X": {ID: "303a-1001-X", Port: "upper-blue", BusID: "1-1.1", VendorID: "303a", ProductID: "1001", Speed: "12"}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	m, err := claims.New(filepath.Join(t.TempDir(), "claims.json"), kernel{}, grants{}, devices, log)
+	ports := []string{"lower-blue", "upper-blue"}
+	m, err := claims.New(filepath.Join(t.TempDir(), "claims.json"), ports, kernel{}, grants{}, devices, log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &Server{
-		Auth:      fakeAuth{grants: map[string]bool{"alice usb.list ": true, "carol usb.list ": true, "alice usb.device 303a-1001-X": true, "carol usb.device 303a-1001-X": true}},
-		Inventory: devices, Claims: m, Version: "test", Log: log,
+		Auth:      fakeAuth{grants: map[string]bool{"alice usb.list ": true, "carol usb.list ": true, "alice usb.port upper-blue": true, "carol usb.port upper-blue": true}},
+		Inventory: devices, Claims: m, Ports: ports, Version: "test", Log: log,
 	}
 }
 
@@ -74,37 +75,44 @@ func call(t *testing.T, s *Server, agent, tool string, args map[string]any) (int
 
 func TestToolsFlow(t *testing.T) {
 	s := server(t)
-	dev := map[string]any{"device_id": "303a-1001-X"}
+	dev := map[string]any{"port": "upper-blue"}
 
-	if code, _, body := call(t, s, "bob", "list_devices", map[string]any{}); code != 403 || !strings.Contains(body, `type usb.list, payload {"resource":"azima"}`) {
+	if code, _, body := call(t, s, "bob", "list_ports", map[string]any{}); code != 403 || !strings.Contains(body, `type usb.list, payload {"resource":"azima"}`) {
 		t.Fatalf("ungranted list: %d %s", code, body)
 	}
-	if code, _, body := call(t, s, "bob", "attach_device", dev); code != 403 || !strings.Contains(body, `payload {"device":"303a-1001-X"}`) {
+	if code, _, body := call(t, s, "bob", "attach_port", dev); code != 403 || !strings.Contains(body, `type usb.port, payload {"port":"upper-blue"}`) {
 		t.Fatalf("ungranted attach: %d %s", code, body)
 	}
-	if _, out, _ := call(t, s, "alice", "attach_device", dev); out["result"].(map[string]any)["isError"] == true {
+	if _, out, _ := call(t, s, "alice", "attach_port", dev); out["result"].(map[string]any)["isError"] == true {
 		t.Fatalf("attach: %v", out)
 	}
-	_, out, _ := call(t, s, "carol", "list_devices", map[string]any{})
-	devices := out["result"].(map[string]any)["structuredContent"].(map[string]any)["devices"].([]any)
-	held := devices[0].(map[string]any)["held_by"].(map[string]any)
+	_, out, _ := call(t, s, "carol", "list_ports", map[string]any{})
+	ports := out["result"].(map[string]any)["structuredContent"].(map[string]any)["ports"].([]any)
+	if len(ports) != 2 || ports[0].(map[string]any)["port"] != "lower-blue" || len(ports[0].(map[string]any)["devices"].([]any)) != 0 || ports[0].(map[string]any)["held_by"] != nil {
+		t.Fatalf("every configured port is listed, empty ones too: %v", ports)
+	}
+	upper := ports[1].(map[string]any)
+	if d := upper["devices"].([]any); len(d) != 1 || d[0].(map[string]any)["device_id"] != "303a-1001-X" || d[0].(map[string]any)["port"] != "upper-blue" {
+		t.Fatalf("upper-blue devices: %v", upper)
+	}
+	held := upper["held_by"].(map[string]any)
 	if held["agent_id"] != "alice" || held["grant_expires_at"] != nil {
 		t.Fatalf("carol should see alice holding it without alice's grant details: %v", held)
 	}
-	_, out, _ = call(t, s, "carol", "attach_device", dev)
+	_, out, _ = call(t, s, "carol", "attach_port", dev)
 	res := out["result"].(map[string]any)
 	if res["isError"] != true || !strings.Contains(res["content"].([]any)[0].(map[string]any)["text"].(string), "held by agent alice") {
 		t.Fatalf("carol attach should name the holder: %v", res)
 	}
-	_, out, _ = call(t, s, "carol", "release_device", dev)
+	_, out, _ = call(t, s, "carol", "release_port", dev)
 	if out["result"].(map[string]any)["isError"] != true {
-		t.Fatal("carol released alice's device")
+		t.Fatal("carol released alice's port")
 	}
-	_, out, _ = call(t, s, "alice", "release_device", dev)
+	_, out, _ = call(t, s, "alice", "release_port", dev)
 	if out["result"].(map[string]any)["isError"] == true {
 		t.Fatalf("release: %v", out)
 	}
-	if _, out, _ = call(t, s, "carol", "attach_device", dev); out["result"].(map[string]any)["isError"] == true {
+	if _, out, _ = call(t, s, "carol", "attach_port", dev); out["result"].(map[string]any)["isError"] == true {
 		t.Fatalf("carol attach after release: %v", out)
 	}
 }
@@ -116,9 +124,11 @@ func TestProtocolEdges(t *testing.T) {
 		args map[string]any
 	}{
 		{"unknown_tool", map[string]any{}},
-		{"attach_device", map[string]any{"device_id": "../etc"}},
-		{"attach_device", map[string]any{"device_id": "303a-1001-X", "extra": 1}},
-		{"list_devices", map[string]any{"x": 1}},
+		{"attach_port", map[string]any{"port": "../etc"}},
+		{"attach_port", map[string]any{"port": "side-panel"}},
+		{"attach_port", map[string]any{"device_id": "303a-1001-X"}},
+		{"attach_port", map[string]any{"port": "upper-blue", "extra": 1}},
+		{"list_ports", map[string]any{"x": 1}},
 	} {
 		if _, out, _ := call(t, s, "alice", tc.tool, tc.args); out["error"].(map[string]any)["code"] != float64(-32602) {
 			t.Errorf("%s %v: %v", tc.tool, tc.args, out)
@@ -133,7 +143,7 @@ func TestProtocolEdges(t *testing.T) {
 	r = httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, r)
-	if !strings.Contains(w.Body.String(), "release_device") {
+	if !strings.Contains(w.Body.String(), "release_port") {
 		t.Fatalf("tools/list: %s", w.Body)
 	}
 }

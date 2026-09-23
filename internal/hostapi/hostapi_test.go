@@ -71,9 +71,9 @@ func (grants) GrantActive(context.Context, string) (bool, error) { return true, 
 func setup(t *testing.T) (*Importer, *claims.Manager, *fakeKernel, string) {
 	sum := sha256.Sum256([]byte(token))
 	k := &fakeKernel{handed: map[string]uintptr{}, bound: map[string]bool{}}
-	devices := inv{"esp": {ID: "esp", BusID: "1-1.1", Speed: "12"}, "other": {ID: "other", BusID: "1-1.2"}}
+	devices := inv{"esp": {ID: "esp", Port: "upper-blue", BusID: "1-1.1", Speed: "12"}, "other": {ID: "other", Port: "lower-blue", BusID: "1-1.2"}}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	m, err := claims.New(filepath.Join(t.TempDir(), "c.json"), k, grants{}, devices, log)
+	m, err := claims.New(filepath.Join(t.TempDir(), "c.json"), []string{"upper-blue", "lower-blue"}, k, grants{}, devices, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestImportRequiresTokenAndClaim(t *testing.T) {
 	if _, err := importVia(t, addr, token, "1-1.1"); err != usbip.ErrImportRefused {
 		t.Fatalf("unclaimed import: %v", err)
 	}
-	m.Claim("alice", "esp", "g", time.Now().Add(time.Hour))
+	m.Claim("alice", "upper-blue", "g", time.Now().Add(time.Hour))
 	if _, err := importVia(t, addr, token, "1-1.2"); err != usbip.ErrImportRefused {
 		t.Fatalf("import of another device: %v", err)
 	}
@@ -140,7 +140,7 @@ func TestStateLongPoll(t *testing.T) {
 	done := make(chan map[string]any)
 	go func() { _, out := get("?since=" + jsonNum(v)); done <- out }()
 	time.Sleep(50 * time.Millisecond)
-	m.Claim("alice", "esp", "g", time.Now().Add(time.Hour))
+	m.Claim("alice", "upper-blue", "g", time.Now().Add(time.Hour))
 	select {
 	case out := <-done:
 		a := out["attachments"].([]any)

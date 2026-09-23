@@ -134,14 +134,14 @@ func (im *Importer) handle(conn net.Conn) {
 		im.Log.Warn("usbip: bad import request", "agent", agent, "error", err)
 		return
 	}
-	deviceID, ok := im.Claims.AuthorizeImport(agent, busID)
+	port, deviceID, ok := im.Claims.AuthorizeImport(agent, busID)
 	if !ok {
 		im.Log.Warn("usbip: import refused", "agent", agent, "busid", busID)
 		usbip.WriteImportReply(conn, nil)
 		return
 	}
 	fail := func(stage string, err error) {
-		im.Log.Error("usbip: import failed", "agent", agent, "device", deviceID, "busid", busID, "stage", stage, "error", err)
+		im.Log.Error("usbip: import failed", "agent", agent, "port", port, "device", deviceID, "busid", busID, "stage", stage, "error", err)
 		usbip.WriteImportReply(conn, nil)
 		im.Kernel.Disconnect(busID)
 	}
@@ -182,7 +182,7 @@ func (im *Importer) handle(conn net.Conn) {
 	handed = true
 	conn.Close()
 	im.Claims.Changed()
-	im.Log.Info("usbip: device connected", "agent", agent, "device", deviceID, "busid", busID)
+	im.Log.Info("usbip: device connected", "agent", agent, "port", port, "device", deviceID, "busid", busID)
 }
 
 // fileOf duplicates the connection's descriptor for handing to the kernel.

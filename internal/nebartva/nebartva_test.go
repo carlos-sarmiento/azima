@@ -60,12 +60,12 @@ func TestAuthorizeDeviceKeepsGrant(t *testing.T) {
 		}
 		json.NewDecoder(r.Body).Decode(&v)
 		digest := sha256.Sum256(body)
-		if r.URL.Path != "/v1/request-authorize" || r.Header.Get("Authorization") != "Bearer "+serviceToken || v.Capability.Type != CapDevice || v.Capability.Scope != "agent" || v.Capability.Payload["device"] != "303a-1001-X" || len(v.Capability.Payload) != 1 || v.Observed.Digest != base64.RawURLEncoding.EncodeToString(digest[:]) {
+		if r.URL.Path != "/v1/request-authorize" || r.Header.Get("Authorization") != "Bearer "+serviceToken || v.Capability.Type != CapPort || v.Capability.Scope != "agent" || v.Capability.Payload["port"] != "upper-blue" || len(v.Capability.Payload) != 1 || v.Observed.Digest != base64.RawURLEncoding.EncodeToString(digest[:]) {
 			t.Errorf("request contract mismatch: %+v", v)
 		}
 		fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g1","scope":"agent","expires_at":%d,"retry":false}`, version, expires)
 	})
-	d, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, CapDevice, "303a-1001-X")
+	d, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, CapPort, "upper-blue")
 	if status != 0 || d.AgentID != "alice" || d.GrantID != "g1" || d.ExpiresAt == nil || d.ExpiresAt.Unix() != expires {
 		t.Fatalf("%+v %d", d, status)
 	}
@@ -90,7 +90,7 @@ func TestAuthorizeFailClosed(t *testing.T) {
 				w.WriteHeader(c.code)
 				fmt.Fprint(w, c.reply)
 			})
-			if _, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, CapDevice, "303a-1001-X"); status != c.status {
+			if _, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, CapPort, "upper-blue"); status != c.status {
 				t.Fatalf("status %d want %d", status, c.status)
 			}
 		})
@@ -98,7 +98,7 @@ func TestAuthorizeFailClosed(t *testing.T) {
 	a := authorizer(t, func(w http.ResponseWriter, r *http.Request) { t.Error("authority called") })
 	r := mcpRequest("alice", body)
 	r.Header.Set("Authorization", "Bearer x")
-	if _, status := a.Authorize(t.Context(), r, body, CapDevice, "d"); status != 401 {
+	if _, status := a.Authorize(t.Context(), r, body, CapPort, "d"); status != 401 {
 		t.Fatalf("ambiguous credentials accepted: %d", status)
 	}
 	if _, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, "usb.admin", "d"); status != 403 {
@@ -141,7 +141,7 @@ func validate(t *testing.T, a *Authorizer, body string) map[string]any {
 	r := httptest.NewRequest("POST", "/nebartva/validate", strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+validationToken)
 	w := httptest.NewRecorder()
-	a.ValidateHandler(func(id string) (string, bool) { return "ESP32 (303a:1001)", id == "303a-1001-X" })(w, r)
+	a.ValidateHandler(func(id string) (string, bool) { return "Adafruit Metro ESP32-S3 (239a:8145)", id == "upper-blue" })(w, r)
 	var out map[string]any
 	json.Unmarshal(w.Body.Bytes(), &out)
 	return out
@@ -154,14 +154,14 @@ func TestValidation(t *testing.T) {
 		name, typ, payload, requested string
 		valid                         bool
 	}{
-		{"device 2h", CapDevice, `{"device":"303a-1001-X"}`, `{"scope":"agent","standing":false,"ttl_seconds":7200}`, true},
-		{"device min", CapDevice, `{"device":"303a-1001-X"}`, `{"scope":"agent","standing":false,"ttl_seconds":300}`, true},
-		{"device too short", CapDevice, `{"device":"303a-1001-X"}`, `{"scope":"agent","standing":false,"ttl_seconds":299}`, false},
-		{"device too long", CapDevice, `{"device":"303a-1001-X"}`, `{"scope":"agent","standing":false,"ttl_seconds":259201}`, false},
-		{"device standing", CapDevice, `{"device":"303a-1001-X"}`, `{"scope":"agent","standing":true}`, false},
-		{"unknown device", CapDevice, `{"device":"dead-beef-1"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
-		{"extra payload", CapDevice, `{"device":"303a-1001-X","x":"y"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
-		{"session scope", CapDevice, `{"device":"303a-1001-X"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
+		{"port 2h", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":7200}`, true},
+		{"port min", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":300}`, true},
+		{"port too short", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":299}`, false},
+		{"port too long", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":259201}`, false},
+		{"port standing", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":true}`, false},
+		{"unknown port", CapPort, `{"port":"side-panel"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
+		{"extra payload", CapPort, `{"port":"upper-blue","x":"y"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
+		{"session scope", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
 		{"list standing", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":true}`, true},
 		{"list finite", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, true},
 		{"list wrong resource", CapList, `{"resource":"x"}`, `{"scope":"agent","standing":true}`, false},
@@ -173,15 +173,19 @@ func TestValidation(t *testing.T) {
 			t.Errorf("%s: %v", c.name, out)
 		}
 	}
-	out := validate(t, a, fmt.Sprintf(base, CapDevice, `{"device":"303a-1001-X"}`, `{"scope":"agent","standing":false,"ttl_seconds":7200}`))
+	out := validate(t, a, fmt.Sprintf(base, CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":7200}`))
 	opts := out["approval_options"].([]any)
 	if len(opts) != 4 {
 		t.Fatalf("alternatives must exclude the requested option: %v", opts)
 	}
 	for _, o := range opts {
 		if o.(map[string]any)["standing"] != false {
-			t.Fatalf("device alternatives must be finite: %v", o)
+			t.Fatalf("port alternatives must be finite: %v", o)
 		}
+	}
+	display := out["display"].(map[string]any)
+	if display["title"] != "Use the upper-blue USB port" || !strings.Contains(display["summary"].(string), "anything plugged into it") || !strings.Contains(display["summary"].(string), "Plugged in now: Adafruit Metro ESP32-S3 (239a:8145)") {
+		t.Fatalf("approval text must describe the port: %v", display)
 	}
 	r := httptest.NewRequest("POST", "/nebartva/validate", strings.NewReader(`{}`))
 	r.Header.Set("Authorization", "Bearer wrong")

@@ -11,4 +11,12 @@ workbenches:
   - agent_id: alice
     token_sha256: <sha256 hex of alice's workbench token>
 usb:
-  deny: []   # extra "vid:pid" or port paths that must never be lent
+  deny: []   # extra "vid:pid" or bus IDs that must never be lent
+  # Lendable ports: name -> the bus IDs the physical port enumerates as. A
+  # grant lends the port and everything plugged into it (behind a hub too).
+  # Raspberry Pi 4 Model B, USB 2 devices (the VL805's internal hub):
+  ports:
+    upper-blue: ["1-1.1"]
+    lower-blue: ["1-1.2"]
+    upper-black: ["1-1.3"]
+    lower-black: ["1-1.4"]

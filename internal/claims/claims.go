@@ -1,7 +1,8 @@
-// Package claims owns who holds which device. The Nebartva grant is checked
-// when a claim is made and then every CheckInterval; a confirmed inactive
-// grant ends the claim at once, and an unconfirmable grant is tolerated for
-// Tolerance before the connection is suspended.
+// Package claims owns who holds which USB port. A claim lends the port and
+// every device on or behind it. The Nebartva grant is checked when a claim is
+// made and then every CheckInterval; a confirmed inactive grant ends the
+// claim at once, and an unconfirmable grant is tolerated for Tolerance before
+// the connections are suspended.
 package claims
 
 import (
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,7 +31,7 @@ const (
 const (
 	StateWaiting   = "waiting"   // claimed; workbench not connected yet
 	StateConnected = "connected" // USB/IP connection live
-	StateAbsent    = "absent"    // unplugged or re-enumerating
+	StateEmpty     = "empty"     // nothing plugged into the port (or re-enumerating)
 	StateSuspended = "suspended" // grant unconfirmed past Tolerance
 )
 
@@ -48,17 +50,13 @@ type Inventory interface {
 }
 
 type Claim struct {
-	DeviceID        string    `json:"device_id"`
+	Port            string    `json:"port"`
 	AgentID         string    `json:"agent_id"`
 	GrantID         string    `json:"grant_id"`
 	GrantExpiresAt  time.Time `json:"grant_expires_at"`
 	ClaimedAt       time.Time `json:"claimed_at"`
 	LastConfirmedAt time.Time `json:"last_confirmed_at"`
 	Suspended       bool      `json:"suspended,omitempty"`
-	// BusID is the port the device was last seen on. While the device is
-	// absent, whatever enumerates on that port stands in for it: boards
-	// re-enumerate under another identity when they enter a bootloader.
-	BusID string `json:"busid,omitempty"`
 
 	nextCheck time.Time
 	// checking holds the grant ID of the in-flight check, if any.
@@ -66,42 +64,43 @@ type Claim struct {
 	lastState string
 }
 
-// Attachment is one claim as a workbench sees it.
+// Attachment is one device on a claimed port as a workbench sees it. An
+// empty or suspended port is one attachment without a device.
 type Attachment struct {
-	DeviceID string `json:"device_id"`
+	Port     string `json:"port"`
+	DeviceID string `json:"device_id,omitempty"`
 	BusID    string `json:"busid,omitempty"`
 	Speed    string `json:"speed,omitempty"`
 	State    string `json:"state"`
 }
 
-// Holder describes a claim for device listings.
+// Holder describes a claim for port listings.
 type Holder struct {
 	AgentID        string     `json:"agent_id"`
 	Since          time.Time  `json:"since"`
 	State          string     `json:"state"`
 	GrantExpiresAt *time.Time `json:"grant_expires_at,omitempty"`
-	// LentAs names the claimed device this one stands in for on its port.
-	LentAs string `json:"lent_as,omitempty"`
 }
 
 type HeldError struct {
-	DeviceID, AgentID string
-	Since             time.Time
+	Port, AgentID string
+	Since         time.Time
 }
 
 func (e *HeldError) Error() string {
-	return fmt.Sprintf("device %s is held by agent %s since %s; it must release it first", e.DeviceID, e.AgentID, e.Since.UTC().Format(time.RFC3339))
+	return fmt.Sprintf("port %s is held by agent %s since %s; it must release it first", e.Port, e.AgentID, e.Since.UTC().Format(time.RFC3339))
 }
 
 var (
-	ErrNotHeld      = errors.New("you do not hold this device")
-	ErrNotPresent   = errors.New("device is not connected to the Azima host")
+	ErrNotHeld      = errors.New("you do not hold this port")
+	ErrUnknownPort  = errors.New("the Azima host has no port by that name; see list_ports")
 	ErrGrantExpired = errors.New("grant has already expired")
 )
 
 type Manager struct {
 	mu      sync.Mutex
 	claims  map[string]*Claim
+	ports   map[string]bool
 	version uint64
 	changed chan struct{}
 
@@ -115,8 +114,13 @@ type Manager struct {
 	syncChecks bool
 }
 
-func New(statePath string, k Kernel, g Grants, inv Inventory, log *slog.Logger) (*Manager, error) {
-	m := &Manager{claims: map[string]*Claim{}, changed: make(chan struct{}), path: statePath, kernel: k, grants: g, inventory: inv, log: log, now: time.Now}
+// New loads persisted claims for the configured ports; claims on ports that
+// are no longer configured are dropped.
+func New(statePath string, ports []string, k Kernel, g Grants, inv Inventory, log *slog.Logger) (*Manager, error) {
+	m := &Manager{claims: map[string]*Claim{}, ports: map[string]bool{}, changed: make(chan struct{}), path: statePath, kernel: k, grants: g, inventory: inv, log: log, now: time.Now}
+	for _, p := range ports {
+		m.ports[p] = true
+	}
 	b, err := os.ReadFile(statePath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -130,7 +134,11 @@ func New(statePath string, k Kernel, g Grants, inv Inventory, log *slog.Logger) 
 			return nil, fmt.Errorf("claims state %s: %w", statePath, err)
 		}
 		for _, c := range state.Claims {
-			m.claims[c.DeviceID] = c
+			if !m.ports[c.Port] {
+				log.Warn("dropping claim on an unconfigured port", "port", c.Port, "agent", c.AgentID)
+				continue
+			}
+			m.claims[c.Port] = c
 		}
 	}
 	return m, nil
@@ -142,7 +150,7 @@ func (m *Manager) save() {
 	for _, c := range m.claims {
 		list = append(list, c)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].DeviceID < list[j].DeviceID })
+	sort.Slice(list, func(i, j int) bool { return list[i].Port < list[j].Port })
 	b, _ := json.MarshalIndent(map[string]any{"claims": list}, "", "  ")
 	tmp := m.path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -179,33 +187,24 @@ func (m *Manager) Changed() {
 	m.bump()
 }
 
-// Claim creates or refreshes agentID's claim on deviceID under grantID.
-func (m *Manager) Claim(agentID, deviceID, grantID string, expiresAt time.Time) (Claim, error) {
+// Claim creates or refreshes agentID's claim on port under grantID.
+func (m *Manager) Claim(agentID, port, grantID string, expiresAt time.Time) (Claim, error) {
 	now := m.now()
 	if !expiresAt.After(now) {
 		return Claim{}, ErrGrantExpired
 	}
-	devices := m.inventory.Devices()
+	if !m.ports[port] {
+		return Claim{}, ErrUnknownPort
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c, ok := m.claims[deviceID]
-	d, present := devices[deviceID]
-	if !present && !ok {
-		return Claim{}, ErrNotPresent
-	}
+	c, ok := m.claims[port]
 	if ok && c.AgentID != agentID {
-		return Claim{}, &HeldError{DeviceID: deviceID, AgentID: c.AgentID, Since: c.ClaimedAt}
+		return Claim{}, &HeldError{Port: port, AgentID: c.AgentID, Since: c.ClaimedAt}
 	}
 	if !ok {
-		// The device may be standing in for another agent's claim on its port.
-		if other := m.followerOf(deviceID, devices); other != nil && other.AgentID != agentID {
-			return Claim{}, &HeldError{DeviceID: deviceID, AgentID: other.AgentID, Since: other.ClaimedAt}
-		}
-		c = &Claim{DeviceID: deviceID, AgentID: agentID, ClaimedAt: now}
-		m.claims[deviceID] = c
-	}
-	if present {
-		c.BusID = d.BusID
+		c = &Claim{Port: port, AgentID: agentID, ClaimedAt: now}
+		m.claims[port] = c
 	}
 	c.GrantID, c.GrantExpiresAt, c.LastConfirmedAt, c.Suspended = grantID, expiresAt, now, false
 	c.nextCheck = now.Add(CheckInterval)
@@ -215,110 +214,99 @@ func (m *Manager) Claim(agentID, deviceID, grantID string, expiresAt time.Time) 
 }
 
 // Release ends agentID's claim. The Nebartva grant is untouched.
-func (m *Manager) Release(agentID, deviceID string) error {
-	devices := m.inventory.Devices()
+func (m *Manager) Release(agentID, port string) error {
 	m.mu.Lock()
-	c, ok := m.claims[deviceID]
-	if !ok {
-		c = m.followerOf(deviceID, devices)
-	}
-	if c == nil || c.AgentID != agentID {
+	c, ok := m.claims[port]
+	if !ok || c.AgentID != agentID {
 		m.mu.Unlock()
 		return ErrNotHeld
 	}
 	m.mu.Unlock()
-	m.end(c.DeviceID, c.GrantID, "released by agent")
+	m.end(port, c.GrantID, "released by agent")
 	return nil
 }
 
 // Revoked ends every claim held under grantID (Nebartva revocation push).
 func (m *Manager) Revoked(grantID string) {
 	m.mu.Lock()
-	var devices []string
-	for id, c := range m.claims {
+	var ports []string
+	for port, c := range m.claims {
 		if c.GrantID == grantID {
-			devices = append(devices, id)
+			ports = append(ports, port)
 		}
 	}
 	m.mu.Unlock()
-	for _, id := range devices {
-		m.end(id, grantID, "grant revoked (push)")
+	for _, port := range ports {
+		m.end(port, grantID, "grant revoked (push)")
 	}
 }
 
 // end removes the claim if it is still held under grantID and drops the
-// connection.
-func (m *Manager) end(deviceID, grantID, reason string) {
-	devices := m.inventory.Devices()
+// connection of every device on the port.
+func (m *Manager) end(port, grantID, reason string) {
 	m.mu.Lock()
-	c, ok := m.claims[deviceID]
+	c, ok := m.claims[port]
 	if !ok || c.GrantID != grantID {
 		m.mu.Unlock()
 		return
 	}
-	d, present := m.resolve(c, devices)
-	delete(m.claims, deviceID)
+	delete(m.claims, port)
 	m.save()
 	m.bump()
 	m.mu.Unlock()
-	m.log.Info("claim ended", "device", deviceID, "agent", c.AgentID, "grant", grantID, "reason", reason)
-	if present {
-		m.disconnect(deviceID, d.BusID)
+	m.log.Info("claim ended", "port", port, "agent", c.AgentID, "grant", grantID, "reason", reason)
+	m.disconnect(port)
+}
+
+func (m *Manager) disconnect(port string) {
+	for _, d := range on(port, m.inventory.Devices()) {
+		if err := m.kernel.Disconnect(d.BusID); err != nil {
+			m.log.Error("disconnect", "port", port, "device", d.ID, "busid", d.BusID, "error", err)
+		}
 	}
 }
 
-func (m *Manager) disconnect(deviceID, busID string) {
-	if err := m.kernel.Disconnect(busID); err != nil {
-		m.log.Error("disconnect", "device", deviceID, "busid", busID, "error", err)
+// on returns the devices on or behind port, ordered by bus ID.
+func on(port string, devices map[string]hostusb.Device) []hostusb.Device {
+	var out []hostusb.Device
+	for _, d := range devices {
+		if d.Port == port {
+			out = append(out, d)
+		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].BusID < out[j].BusID })
+	return out
 }
 
-// resolve finds the device c holds: the claimed device itself, or while it is
-// absent, the unclaimed device now on its last port. Call with mu held.
-func (m *Manager) resolve(c *Claim, devices map[string]hostusb.Device) (hostusb.Device, bool) {
-	if d, ok := devices[c.DeviceID]; ok {
-		return d, true
+// attachments describes c's port; call with mu held.
+func (m *Manager) attachments(c *Claim, devices map[string]hostusb.Device) []Attachment {
+	if c.Suspended {
+		return []Attachment{{Port: c.Port, State: StateSuspended}}
 	}
-	if c.BusID == "" {
-		return hostusb.Device{}, false
+	present := on(c.Port, devices)
+	if len(present) == 0 {
+		return []Attachment{{Port: c.Port, State: StateEmpty}}
 	}
-	for id, d := range devices {
-		if d.BusID != c.BusID {
-			continue
+	out := make([]Attachment, 0, len(present))
+	for _, d := range present {
+		state := StateWaiting
+		if m.kernel.Status(d.BusID) == hostusb.StatusUsed {
+			state = StateConnected
 		}
-		if _, claimed := m.claims[id]; claimed {
-			return hostusb.Device{}, false
-		}
-		return d, true
+		out = append(out, Attachment{Port: c.Port, DeviceID: d.ID, BusID: d.BusID, Speed: d.Speed, State: state})
 	}
-	return hostusb.Device{}, false
+	return out
 }
 
-// followerOf returns the claim a present device currently stands in for.
-// Call with mu held.
-func (m *Manager) followerOf(deviceID string, devices map[string]hostusb.Device) *Claim {
-	for _, c := range m.claims {
-		if c.DeviceID == deviceID {
-			continue
-		}
-		if d, ok := m.resolve(c, devices); ok && d.ID == deviceID {
-			return c
+// portState summarizes a port: connected when any device is connected.
+func portState(atts []Attachment) string {
+	state := atts[0].State
+	for _, a := range atts {
+		if a.State == StateConnected {
+			return StateConnected
 		}
 	}
-	return nil
-}
-
-func (m *Manager) state(c *Claim, devices map[string]hostusb.Device) (string, hostusb.Device) {
-	d, present := m.resolve(c, devices)
-	switch {
-	case c.Suspended:
-		return StateSuspended, d
-	case !present:
-		return StateAbsent, d
-	case m.kernel.Status(d.BusID) == hostusb.StatusUsed:
-		return StateConnected, d
-	}
-	return StateWaiting, d
+	return state
 }
 
 // Workbench returns agentID's attachments and the state version.
@@ -328,17 +316,16 @@ func (m *Manager) Workbench(agentID string) (uint64, []Attachment) {
 	defer m.mu.Unlock()
 	out := []Attachment{}
 	for _, c := range m.claims {
-		if c.AgentID != agentID {
-			continue
+		if c.AgentID == agentID {
+			out = append(out, m.attachments(c, devices)...)
 		}
-		state, d := m.state(c, devices)
-		a := Attachment{DeviceID: c.DeviceID, State: state}
-		if state == StateWaiting || state == StateConnected {
-			a.BusID, a.Speed = d.BusID, d.Speed
-		}
-		out = append(out, a)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Port != out[j].Port {
+			return out[i].Port < out[j].Port
+		}
+		return out[i].BusID < out[j].BusID
+	})
 	return m.version, out
 }
 
@@ -357,43 +344,42 @@ func (m *Manager) Wait(ctx context.Context, since uint64) {
 	}
 }
 
-// Holders reports every claim for listings; grant expiry is shown only to
-// the holder.
+// Holders reports every claim by port for listings; grant expiry is shown
+// only to the holder.
 func (m *Manager) Holders(viewer string) map[string]Holder {
 	devices := m.inventory.Devices()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := map[string]Holder{}
-	for id, c := range m.claims {
-		state, d := m.state(c, devices)
-		h := Holder{AgentID: c.AgentID, Since: c.ClaimedAt, State: state}
+	for port, c := range m.claims {
+		h := Holder{AgentID: c.AgentID, Since: c.ClaimedAt, State: portState(m.attachments(c, devices))}
 		if c.AgentID == viewer {
 			t := c.GrantExpiresAt
 			h.GrantExpiresAt = &t
 		}
-		out[id] = h
-		if d.ID != "" && d.ID != id {
-			h.LentAs = id
-			out[d.ID] = h
-		}
+		out[port] = h
 	}
 	return out
 }
 
-// AuthorizeImport reports which claimed device a workbench may import at
-// busID. Suspended or expired claims are refused.
-func (m *Manager) AuthorizeImport(agentID, busID string) (string, bool) {
+// AuthorizeImport reports the port and device a workbench may import at
+// busID: a device on a port it holds. Suspended or expired claims are
+// refused.
+func (m *Manager) AuthorizeImport(agentID, busID string) (port, deviceID string, ok bool) {
 	devices := m.inventory.Devices()
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for id, c := range m.claims {
-		d, ok := m.resolve(c, devices)
-		if ok && c.AgentID == agentID && d.BusID == busID && !c.Suspended && now.Before(c.GrantExpiresAt) {
-			return id, true
+	for _, d := range devices {
+		if d.BusID != busID {
+			continue
+		}
+		c, held := m.claims[d.Port]
+		if held && c.AgentID == agentID && !c.Suspended && now.Before(c.GrantExpiresAt) {
+			return d.Port, d.ID, true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 // Run drives expiry deadlines, grant checks, and connection-state changes.
@@ -415,55 +401,51 @@ func (m *Manager) Run(ctx context.Context) {
 func (m *Manager) Tick(ctx context.Context) {
 	now := m.now()
 	devices := m.inventory.Devices()
-	type due struct{ device, grant string }
+	type due struct{ port, grant string }
 	var expired, checks []due
 	m.mu.Lock()
-	changed, moved := false, false
-	for id, c := range m.claims {
+	changed := false
+	for port, c := range m.claims {
 		if !now.Before(c.GrantExpiresAt) {
-			expired = append(expired, due{id, c.GrantID})
+			expired = append(expired, due{port, c.GrantID})
 			continue
 		}
 		if c.checking == "" && !now.Before(c.nextCheck) {
 			c.checking = c.GrantID
-			checks = append(checks, due{id, c.GrantID})
+			checks = append(checks, due{port, c.GrantID})
 		}
-		if d, ok := devices[id]; ok && d.BusID != c.BusID {
-			c.BusID = d.BusID
-			moved = true
+		var sig []string
+		for _, a := range m.attachments(c, devices) {
+			sig = append(sig, a.DeviceID+"@"+a.BusID+"="+a.State)
 		}
-		if state, _ := m.state(c, devices); state != c.lastState {
+		if state := strings.Join(sig, ","); state != c.lastState {
 			c.lastState = state
 			changed = true
 		}
-	}
-	if moved {
-		m.save()
 	}
 	if changed {
 		m.bump()
 	}
 	m.mu.Unlock()
 	for _, e := range expired {
-		m.end(e.device, e.grant, "grant expired")
+		m.end(e.port, e.grant, "grant expired")
 	}
 	for _, c := range checks {
 		if m.syncChecks {
-			m.check(ctx, c.device, c.grant)
+			m.check(ctx, c.port, c.grant)
 		} else {
-			go m.check(ctx, c.device, c.grant)
+			go m.check(ctx, c.port, c.grant)
 		}
 	}
 }
 
-func (m *Manager) check(ctx context.Context, deviceID, grantID string) {
+func (m *Manager) check(ctx context.Context, port, grantID string) {
 	cctx, cancel := context.WithTimeout(ctx, CheckTimeout)
 	active, err := m.grants.GrantActive(cctx, grantID)
 	cancel()
 	now := m.now()
-	devices := m.inventory.Devices()
 	m.mu.Lock()
-	c, ok := m.claims[deviceID]
+	c, ok := m.claims[port]
 	if ok && c.checking == grantID {
 		c.checking = ""
 	}
@@ -481,26 +463,23 @@ func (m *Manager) check(ctx context.Context, deviceID, grantID string) {
 			c.Suspended = false
 			m.save()
 			m.bump()
-			m.log.Info("claim resumed", "device", deviceID, "agent", c.AgentID)
+			m.log.Info("claim resumed", "port", port, "agent", c.AgentID)
 		}
 		m.mu.Unlock()
 	case err == nil:
 		m.mu.Unlock()
-		m.end(deviceID, grantID, "grant no longer active")
+		m.end(port, grantID, "grant no longer active")
 	default:
 		suspend := !c.Suspended && now.Sub(c.LastConfirmedAt) >= Tolerance
-		var d hostusb.Device
-		present := false
 		if suspend {
-			d, present = m.resolve(c, devices)
 			c.Suspended = true
 			m.save()
 			m.bump()
 		}
 		m.mu.Unlock()
-		m.log.Warn("grant check failed", "device", deviceID, "grant", grantID, "error", err, "suspended", suspend)
-		if present {
-			m.disconnect(deviceID, d.BusID)
+		m.log.Warn("grant check failed", "port", port, "grant", grantID, "error", err, "suspended", suspend)
+		if suspend {
+			m.disconnect(port)
 		}
 	}
 }

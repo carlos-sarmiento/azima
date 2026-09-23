@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,6 +40,8 @@ const (
 	validationToken = "validation-token-0123456789abcdefghijklmn"
 	workbenchToken  = "workbench-token-alice-0123456789abcdefghij"
 	deviceID        = "1d6b-0104-AZIMAE2E"
+	portName        = "e2e"
+	linkDir         = "/tmp/e2e/devlinks"
 	udc             = "/sys/kernel/config/usb_gadget/g1/UDC"
 )
 
@@ -292,30 +295,49 @@ func tool(agent, name string, args map[string]any) (int, map[string]any, string)
 	return 200, out.Result.StructuredContent, ""
 }
 
-func heldBy(agent string) (string, string) {
-	_, res, _ := tool(agent, "list_devices", map[string]any{})
-	for _, d := range asList(res["devices"]) {
-		m := d.(map[string]any)
-		if m["device_id"] == deviceID {
-			if h, ok := m["held_by"].(map[string]any); ok {
-				return fmt.Sprint(h["agent_id"]), fmt.Sprint(h["state"])
-			}
-			return "", "free"
-		}
-	}
-	return "", "missing"
-}
-
-// holderOf returns id's held_by as agent sees it in list_devices.
-func holderOf(agent, id string) map[string]any {
-	_, res, _ := tool(agent, "list_devices", map[string]any{})
-	for _, d := range asList(res["devices"]) {
-		if m := d.(map[string]any); m["device_id"] == id {
-			h, _ := m["held_by"].(map[string]any)
-			return h
+// port returns the e2e port as agent sees it in list_ports.
+func port(agent string) map[string]any {
+	_, res, _ := tool(agent, "list_ports", map[string]any{})
+	for _, p := range asList(res["ports"]) {
+		if m := p.(map[string]any); m["port"] == portName {
+			return m
 		}
 	}
 	return nil
+}
+
+func heldBy(agent string) (string, string) {
+	p := port(agent)
+	if p == nil {
+		return "", "missing"
+	}
+	if h, ok := p["held_by"].(map[string]any); ok {
+		return fmt.Sprint(h["agent_id"]), fmt.Sprint(h["state"])
+	}
+	return "", "free"
+}
+
+func portDevices(agent string) []string {
+	var ids []string
+	for _, d := range asList(port(agent)["devices"]) {
+		ids = append(ids, fmt.Sprint(d.(map[string]any)["device_id"]))
+	}
+	return ids
+}
+
+// gadgetBusID finds the e2e gadget's bus ID on the dummy host controller.
+func gadgetBusID() string {
+	paths, _ := filepath.Glob("/sys/bus/usb/devices/*/idProduct")
+	for _, p := range paths {
+		d := filepath.Dir(p)
+		vid, _ := os.ReadFile(filepath.Join(d, "idVendor"))
+		pid, _ := os.ReadFile(p)
+		if strings.TrimSpace(string(vid)) == "1d6b" && strings.TrimSpace(string(pid)) == "0104" {
+			return filepath.Base(d)
+		}
+	}
+	must(fmt.Errorf("e2e gadget not enumerated"))
+	return ""
 }
 
 // reidentify re-enumerates the gadget under another product ID and serial.
@@ -334,6 +356,7 @@ func asList(v any) []any { l, _ := v.([]any); return l }
 
 type status struct {
 	Attachments []struct {
+		Port     string   `json:"port"`
 		DeviceID string   `json:"device_id"`
 		State    string   `json:"state"`
 		TTYs     []string `json:"ttys"`
@@ -348,7 +371,7 @@ func guestTTY() string {
 	var s status
 	json.Unmarshal(b, &s)
 	for _, a := range s.Attachments {
-		if a.DeviceID == deviceID && len(a.TTYs) > 0 {
+		if a.Port == portName && len(a.TTYs) > 0 {
 			if _, err := os.Stat(a.TTYs[0]); err == nil {
 				return a.TTYs[0]
 			}
@@ -457,8 +480,13 @@ nebartva:
   validation_token: %s
 workbenches:
   - {agent_id: alice, token_sha256: %s}
-`, dir, serviceToken, validationToken, hex.EncodeToString(sum[:]))
-	guestCfg := fmt.Sprintf("api_url: https://azima.test:8443\nusbip_address: azima-usbip.test:8444\ntoken: %s\nca_file: %s/ca.pem\ndev_dir: /run/vmdev\n", workbenchToken, dir)
+usb:
+  ports:
+    %s: [%q]
+    spare: ["9-9"]
+`, dir, serviceToken, validationToken, hex.EncodeToString(sum[:]), portName, gadgetBusID())
+	must(os.MkdirAll(linkDir, 0o755))
+	guestCfg := fmt.Sprintf("api_url: https://azima.test:8443\nusbip_address: azima-usbip.test:8444\ntoken: %s\nca_file: %s/ca.pem\ndev_dir: /run/vmdev\ntty_link_dir: %s\n", workbenchToken, dir, linkDir)
 	must(os.WriteFile(filepath.Join(dir, "host.yaml"), []byte(hostCfg), 0o600))
 	must(os.WriteFile(filepath.Join(dir, "guest.yaml"), []byte(guestCfg), 0o600))
 	hostCmd = start("host", "host", "--config", filepath.Join(dir, "host.yaml"))
@@ -476,37 +504,41 @@ workbenches:
 		return nil
 	}())
 
-	dev := map[string]any{"device_id": deviceID}
+	dev := map[string]any{"port": portName}
 
-	code, _, body := tool("alice", "list_devices", map[string]any{})
+	code, _, body := tool("alice", "list_ports", map[string]any{})
 	check("list requires usb.list grant", code == 403 && strings.Contains(body, "usb.list"), code, body)
 	auth.grant("alice", "usb.list", map[string]string{"resource": "azima"}, 0)
 	auth.grant("carol", "usb.list", map[string]string{"resource": "azima"}, 0)
 	who, state := heldBy("alice")
-	check("gadget listed and free", who == "" && state == "free", who, state)
+	check("gadget listed on its port and free", who == "" && state == "free" && slices.Contains(portDevices("alice"), deviceID), who, state, portDevices("alice"))
 
-	code, _, body = tool("alice", "attach_device", dev)
-	check("attach requires usb.device grant", code == 403 && strings.Contains(body, deviceID), code, body)
+	code, _, body = tool("alice", "attach_port", dev)
+	check("attach requires usb.port grant", code == 403 && strings.Contains(body, `{"port":"e2e"}`), code, body)
 
-	g1 := auth.grant("alice", "usb.device", map[string]string{"device": deviceID}, time.Hour)
-	code, res, body := tool("alice", "attach_device", dev)
+	g1 := auth.grant("alice", "usb.port", map[string]string{"port": portName}, time.Hour)
+	code, res, body := tool("alice", "attach_port", dev)
 	check("attach with grant", code == 200 && res != nil, code, body)
 	check("workbench gets a tty", waitFor(15*time.Second, func() bool { return guestTTY() != "" }), guestTTY())
 	check("tty shared with dialout", func() bool {
 		info, err := os.Stat(guestTTY())
 		st, ok := info.Sys().(*syscall.Stat_t)
-		return err == nil && ok && st.Gid == 20 && info.Mode().Perm() == 0o660 && strings.HasPrefix(guestTTY(), "/run/vmdev/")
+		return err == nil && ok && st.Gid == 20 && info.Mode().Perm() == 0o660
 	}(), guestTTY())
-	check("tty link published", func() bool {
-		m, _ := filepath.Glob("/run/azima/dev/" + deviceID + "/tty*")
+	check("tty linked where serial tools look", func() bool {
+		target, err := os.Readlink(guestTTY())
+		return err == nil && strings.HasPrefix(guestTTY(), linkDir+"/") && strings.HasPrefix(target, "/run/vmdev/")
+	}(), guestTTY())
+	check("tty link published per port", func() bool {
+		m, _ := filepath.Glob("/run/azima/dev/" + portName + "/tty*")
 		return len(m) == 1
 	}())
 	err := serialWorks("1")
 	check("bytes flow both ways", err == nil, err)
 	who, state = heldBy("carol")
 	check("other agent sees holder", who == "alice" && state == "connected", who, state)
-	auth.grant("carol", "usb.device", map[string]string{"device": deviceID}, time.Hour)
-	_, _, body = tool("carol", "attach_device", dev)
+	auth.grant("carol", "usb.port", map[string]string{"port": portName}, time.Hour)
+	_, _, body = tool("carol", "attach_port", dev)
 	check("other agent cannot take it", strings.Contains(body, "held by agent alice"), body)
 
 	// Replug: the board re-enumerates (as an ESP32 does entering its bootloader).
@@ -516,11 +548,11 @@ workbenches:
 	check("reconnects after re-enumeration", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2") == nil }))
 
 	// Entering a bootloader changes the identity too (an ESP32-S3 goes from
-	// its board vendor's IDs to Espressif's): the claim follows the port.
+	// its board vendor's IDs to Espressif's); the port stays lent.
 	reidentify("0x0105", "AZIMABOOT")
-	check("claim follows its port through a new identity", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2b") == nil }))
-	h := holderOf("carol", "1d6b-0105-AZIMABOOT")
-	check("stand-in listed as lent", h["agent_id"] == "alice" && h["lent_as"] == deviceID, h)
+	check("port keeps lending through a new identity", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2b") == nil }))
+	who, _ = heldBy("carol")
+	check("new identity listed on the held port", who == "alice" && slices.Contains(portDevices("carol"), "1d6b-0105-AZIMABOOT"), who, portDevices("carol"))
 	reidentify("0x0104", "AZIMAE2E")
 	check("original identity reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2c") == nil }))
 
@@ -530,10 +562,10 @@ workbenches:
 	check("authority outage within tolerance keeps the device", err == nil, err)
 	auth.setDown(false)
 
-	_, _, body = tool("alice", "release_device", dev)
+	_, _, body = tool("alice", "release_port", dev)
 	check("release", body == "", body)
 	check("release detaches the workbench", waitFor(5*time.Second, func() bool { return guestAttachments() == 0 && guestTTY() == "" }))
-	code, _, body = tool("alice", "attach_device", dev)
+	code, _, body = tool("alice", "attach_port", dev)
 	check("reattach under the same grant", code == 200 && body == "", code, body)
 	check("reattached device works", waitFor(15*time.Second, func() bool { return guestTTY() != "" && serialWorks("4") == nil }))
 
@@ -541,10 +573,10 @@ workbenches:
 	auth.revoke(g1)
 	check("revoked grant disconnects within one check", waitFor(10*time.Second, func() bool { return guestAttachments() == 0 }), time.Since(start))
 	who, _ = heldBy("carol")
-	check("revocation frees the device", who == "", who)
+	check("revocation frees the port", who == "", who)
 
-	g2 := auth.grant("alice", "usb.device", map[string]string{"device": deviceID}, time.Hour)
-	tool("alice", "attach_device", dev)
+	g2 := auth.grant("alice", "usb.port", map[string]string{"port": portName}, time.Hour)
+	tool("alice", "attach_port", dev)
 	waitFor(15*time.Second, func() bool { return guestTTY() != "" })
 	auth.revoke(g2) // Nebartva revokes, then pushes
 	req, _ := http.NewRequest("POST", "https://azima.test:8443/nebartva/revocations", strings.NewReader(fmt.Sprintf(`{"grant_id":%q,"revoked_at":%d,"reason":"released_by_agent"}`, g2, time.Now().Unix())))
@@ -555,12 +587,12 @@ workbenches:
 	start = time.Now()
 	check("revocation push disconnects immediately", waitFor(3*time.Second, func() bool { return guestAttachments() == 0 }), time.Since(start))
 
-	auth.grant("alice", "usb.device", map[string]string{"device": deviceID}, 20*time.Second)
-	tool("alice", "attach_device", dev)
+	auth.grant("alice", "usb.port", map[string]string{"port": portName}, 20*time.Second)
+	tool("alice", "attach_port", dev)
 	check("short grant attaches", waitFor(15*time.Second, func() bool { return guestTTY() != "" }))
 	check("expiry disconnects at the deadline", waitFor(25*time.Second, func() bool { return guestAttachments() == 0 }))
-	code, _, body = tool("carol", "attach_device", dev)
-	check("device free for the next agent", code == 200 && body == "", code, body)
+	code, _, body = tool("carol", "attach_port", dev)
+	check("port free for the next agent", code == 200 && body == "", code, body)
 
 	if failures > 0 {
 		dumpLogs()

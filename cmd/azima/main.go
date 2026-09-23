@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -91,7 +92,12 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return err
 	}
-	sysfs := hostusb.Sysfs{Root: *root, Deny: cfg.USB.Deny}
+	sysfs := hostusb.Sysfs{Root: *root, Deny: cfg.USB.Deny, Ports: cfg.USB.Ports}
+	ports := make([]string, 0, len(cfg.USB.Ports))
+	for name := range cfg.USB.Ports {
+		ports = append(ports, name)
+	}
+	sort.Strings(ports)
 	inventory := &hostusb.Cache{Sysfs: sysfs}
 	if _, err := inventory.Refresh(); err != nil {
 		return fmt.Errorf("usb inventory: %w", err)
@@ -100,7 +106,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	manager, err := claims.New(filepath.Join(cfg.StateDir, "claims.json"), sysfs, auth, inventory, log)
+	manager, err := claims.New(filepath.Join(cfg.StateDir, "claims.json"), ports, sysfs, auth, inventory, log)
 	if err != nil {
 		return err
 	}
@@ -110,11 +116,23 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	go manager.Run(ctx)
 
 	mux := http.NewServeMux()
-	mux.Handle("POST /mcp", &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Version: version, Log: log})
+	mux.Handle("POST /mcp", &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log})
 	mux.Handle("GET /v1/workbench/state", hostapi.StateHandler(workbenches, manager))
-	mux.Handle("POST /nebartva/validate", auth.ValidateHandler(func(id string) (string, bool) {
-		d, ok := inventory.Devices()[id]
-		return d.Label(), ok
+	mux.Handle("POST /nebartva/validate", auth.ValidateHandler(func(port string) (string, bool) {
+		if _, ok := cfg.USB.Ports[port]; !ok {
+			return "", false
+		}
+		var plugged []string
+		for _, d := range inventory.Devices() {
+			if d.Port == port {
+				plugged = append(plugged, d.Label())
+			}
+		}
+		if len(plugged) == 0 {
+			return "nothing", true
+		}
+		sort.Strings(plugged)
+		return strings.Join(plugged, "; "), true
 	}))
 	mux.Handle("POST /nebartva/revocations", auth.RevocationHandler(manager.Revoked))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +210,7 @@ func runGuest(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("guest", flag.ExitOnError)
 	src, root := sourceFlags(fs)
 	devDir := fs.String("dev-dir", "", "device node directory; overrides dev_dir (the workbench image mounts devtmpfs here)")
+	linkDir := fs.String("tty-link-dir", "", "directory for tty symlinks; overrides tty_link_dir (the workbench uses /dev)")
 	fs.Parse(args)
 	cfg, err := config.LoadGuest(ctx, *src)
 	if err != nil {
@@ -199,6 +218,9 @@ func runGuest(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	if *devDir != "" {
 		cfg.DevDir = *devDir
+	}
+	if *linkDir != "" {
+		cfg.TTYLinkDir = *linkDir
 	}
 	g, err := guest.New(cfg, *root, log)
 	if err != nil {
@@ -223,6 +245,7 @@ func runStatus(args []string) error {
 	}
 	var s struct {
 		Attachments []struct {
+			Port     string   `json:"port"`
 			DeviceID string   `json:"device_id"`
 			State    string   `json:"state"`
 			TTYs     []string `json:"ttys"`
@@ -232,15 +255,20 @@ func runStatus(args []string) error {
 		return err
 	}
 	if len(s.Attachments) == 0 {
-		fmt.Println("No devices attached. Use the Azima MCP tools list_devices and attach_device.")
+		fmt.Println("No ports attached. Use the Azima MCP tools list_ports and attach_port.")
 		return nil
 	}
+	fmt.Printf("%-12s %-10s %-32s %s\n", "PORT", "STATE", "DEVICE", "TTY")
 	for _, a := range s.Attachments {
 		tty := strings.Join(a.TTYs, " ")
 		if tty == "" {
 			tty = "-"
 		}
-		fmt.Printf("%-40s %-10s %s\n", a.DeviceID, a.State, tty)
+		device := a.DeviceID
+		if device == "" {
+			device = "-"
+		}
+		fmt.Printf("%-12s %-10s %-32s %s\n", a.Port, a.State, device, tty)
 	}
 	return nil
 }

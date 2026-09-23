@@ -18,7 +18,8 @@ import (
 // Device is one shareable USB device.
 type Device struct {
 	ID           string `json:"device_id"`
-	BusID        string `json:"port"`
+	Port         string `json:"port"`
+	BusID        string `json:"busid"`
 	VendorID     string `json:"vendor_id"`
 	ProductID    string `json:"product_id"`
 	Manufacturer string `json:"manufacturer,omitempty"`
@@ -38,7 +39,7 @@ func (d Device) Label() string {
 	if d.Serial != "" {
 		s += ", serial " + d.Serial
 	}
-	return s + ", port " + d.BusID + ")"
+	return s + ", " + d.Port + " port)"
 }
 
 // DefaultDeny lists devices integral to common USB hosts (Raspberry Pi
@@ -49,6 +50,21 @@ type Sysfs struct {
 	Root string
 	// Deny holds "vid:pid" pairs or bus IDs that must never be listed.
 	Deny []string
+	// Ports maps each lendable port name to its bus IDs. Only devices on or
+	// behind a named port are listed.
+	Ports map[string][]string
+}
+
+// PortOf names the port busID is on or behind, if any.
+func PortOf(ports map[string][]string, busID string) (string, bool) {
+	for name, ids := range ports {
+		for _, id := range ids {
+			if busID == id || strings.HasPrefix(busID, id+".") {
+				return name, true
+			}
+		}
+	}
+	return "", false
 }
 
 func (s Sysfs) path(parts ...string) string {
@@ -86,10 +102,12 @@ func (s Sysfs) Scan() ([]Device, error) {
 		if s.onVHCI(busID) {
 			continue // imported from another USB/IP host; never re-lent
 		}
-		if s.attr(busID, "removable") == "fixed" || s.connectType(busID) == "hardwired" {
-			continue
+		port, ok := PortOf(s.Ports, busID)
+		if !ok {
+			continue // not on a lendable port
 		}
 		d := Device{
+			Port:         port,
 			BusID:        busID,
 			VendorID:     strings.ToLower(s.attr(busID, "idVendor")),
 			ProductID:    strings.ToLower(s.attr(busID, "idProduct")),
@@ -113,17 +131,6 @@ func (s Sysfs) Scan() ([]Device, error) {
 func (s Sysfs) onVHCI(busID string) bool {
 	target, err := filepath.EvalSymlinks(s.path("sys/bus/usb/devices", busID))
 	return err == nil && strings.Contains(target, "/vhci_hcd.")
-}
-
-// connectType reads the upstream port's connect_type ("hotplug",
-// "hardwired", "not used", "unknown"). The device's "port" link points at the
-// parent hub's port directory.
-func (s Sysfs) connectType(busID string) string {
-	b, err := os.ReadFile(s.path("sys/bus/usb/devices", busID, "port", "connect_type"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
 }
 
 func (s Sysfs) driver(busID string) string {

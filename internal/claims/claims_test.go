@@ -54,6 +54,8 @@ type fakeInventory map[string]hostusb.Device
 
 func (f fakeInventory) Devices() map[string]hostusb.Device { return f }
 
+var rigPorts = []string{"upper-blue", "lower-blue", "upper-black"}
+
 type rig struct {
 	m      *Manager
 	now    time.Time
@@ -68,7 +70,7 @@ func newRig(t *testing.T) *rig {
 		now:    time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC),
 		kernel: &fakeKernel{used: map[string]bool{}},
 		grants: &fakeGrants{active: map[string]bool{"g1": true, "g2": true}},
-		inv:    fakeInventory{"esp": {ID: "esp", BusID: "1-1.1", Speed: "12"}, "ftdi": {ID: "ftdi", BusID: "1-1.2", Speed: "12"}},
+		inv:    fakeInventory{"esp": {ID: "esp", Port: "upper-blue", BusID: "1-1.1", Speed: "12"}, "ftdi": {ID: "ftdi", Port: "lower-blue", BusID: "1-1.2", Speed: "12"}},
 		path:   filepath.Join(t.TempDir(), "state.json"),
 	}
 	r.load(t)
@@ -76,7 +78,7 @@ func newRig(t *testing.T) *rig {
 }
 
 func (r *rig) load(t *testing.T) {
-	m, err := New(r.path, r.kernel, r.grants, r.inv, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m, err := New(r.path, rigPorts, r.kernel, r.grants, r.inv, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,53 +97,53 @@ func (r *rig) advance(d time.Duration) {
 
 func TestClaimIsExclusiveAndVisible(t *testing.T) {
 	r := newRig(t)
-	if _, err := r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour)); err != nil {
+	if _, err := r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.m.Claim("carol", "esp", "g2", r.now.Add(time.Hour))
+	_, err := r.m.Claim("carol", "upper-blue", "g2", r.now.Add(time.Hour))
 	var held *HeldError
 	if !errors.As(err, &held) || held.AgentID != "alice" {
 		t.Fatalf("second agent: %v", err)
 	}
-	h := r.m.Holders("carol")["esp"]
+	h := r.m.Holders("carol")["upper-blue"]
 	if h.AgentID != "alice" || h.State != StateWaiting || h.GrantExpiresAt != nil {
 		t.Fatalf("carol's view: %+v", h)
 	}
-	if r.m.Holders("alice")["esp"].GrantExpiresAt == nil {
+	if r.m.Holders("alice")["upper-blue"].GrantExpiresAt == nil {
 		t.Fatal("holder should see its own grant expiry")
 	}
-	if _, err := r.m.Claim("alice", "gone", "g1", r.now.Add(time.Hour)); !errors.Is(err, ErrNotPresent) {
-		t.Fatalf("absent device: %v", err)
+	if _, err := r.m.Claim("alice", "side-panel", "g1", r.now.Add(time.Hour)); !errors.Is(err, ErrUnknownPort) {
+		t.Fatalf("unknown port: %v", err)
 	}
-	if _, err := r.m.Claim("alice", "ftdi", "g1", r.now); !errors.Is(err, ErrGrantExpired) {
+	if _, err := r.m.Claim("alice", "lower-blue", "g1", r.now); !errors.Is(err, ErrGrantExpired) {
 		t.Fatalf("expired grant: %v", err)
 	}
 }
 
 func TestReleaseKeepsGrantAndAllowsReattach(t *testing.T) {
 	r := newRig(t)
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
+	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))
 	r.kernel.used["1-1.1"] = true
-	if err := r.m.Release("carol", "esp"); !errors.Is(err, ErrNotHeld) {
+	if err := r.m.Release("carol", "upper-blue"); !errors.Is(err, ErrNotHeld) {
 		t.Fatalf("foreign release: %v", err)
 	}
-	if err := r.m.Release("alice", "esp"); err != nil {
+	if err := r.m.Release("alice", "upper-blue"); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.kernel.disconnected) != 1 || r.kernel.used["1-1.1"] {
 		t.Fatal("release must drop the connection")
 	}
-	if _, ok := r.m.Holders("carol")["esp"]; ok {
+	if _, ok := r.m.Holders("carol")["upper-blue"]; ok {
 		t.Fatal("released device still held")
 	}
-	if _, err := r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour)); err != nil {
+	if _, err := r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour)); err != nil {
 		t.Fatalf("re-attach under the same grant: %v", err)
 	}
 }
 
 func TestGrantCheckCadenceAndRevocation(t *testing.T) {
 	r := newRig(t)
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
+	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))
 	r.kernel.used["1-1.1"] = true
 	r.advance(4 * time.Second)
 	if r.grants.calls != 0 {
@@ -157,48 +159,48 @@ func TestGrantCheckCadenceAndRevocation(t *testing.T) {
 	}
 	r.grants.active["g1"] = false
 	r.advance(5 * time.Second)
-	if _, ok := r.m.Holders("x")["esp"]; ok || len(r.kernel.disconnected) != 1 {
+	if _, ok := r.m.Holders("x")["upper-blue"]; ok || len(r.kernel.disconnected) != 1 {
 		t.Fatal("revoked grant must end the claim within one check")
 	}
 }
 
 func TestRevocationPushIsImmediate(t *testing.T) {
 	r := newRig(t)
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
-	r.m.Claim("alice", "ftdi", "g2", r.now.Add(time.Hour))
+	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))
+	r.m.Claim("alice", "lower-blue", "g2", r.now.Add(time.Hour))
 	r.m.Revoked("g1")
 	h := r.m.Holders("alice")
-	if _, ok := h["esp"]; ok || len(r.kernel.disconnected) != 1 {
+	if _, ok := h["upper-blue"]; ok || len(r.kernel.disconnected) != 1 {
 		t.Fatal("push must end the claim")
 	}
-	if _, ok := h["ftdi"]; !ok {
+	if _, ok := h["lower-blue"]; !ok {
 		t.Fatal("other grant's claim must survive")
 	}
 }
 
 func TestExpiryDeadline(t *testing.T) {
 	r := newRig(t)
-	r.m.Claim("alice", "esp", "g1", r.now.Add(90*time.Second))
+	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(90*time.Second))
 	r.advance(89 * time.Second)
-	if _, ok := r.m.Holders("x")["esp"]; !ok {
+	if _, ok := r.m.Holders("x")["upper-blue"]; !ok {
 		t.Fatal("ended early")
 	}
 	r.advance(time.Second)
-	if _, ok := r.m.Holders("x")["esp"]; ok {
+	if _, ok := r.m.Holders("x")["upper-blue"]; ok {
 		t.Fatal("expired claim survived")
 	}
 }
 
 func TestOutageToleranceSuspendAndResume(t *testing.T) {
 	r := newRig(t)
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
+	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))
 	r.kernel.used["1-1.1"] = true
 	r.grants.down = true
 	r.advance(Tolerance - time.Second)
 	if _, a := r.m.Workbench("alice"); a[0].State != StateConnected {
 		t.Fatalf("must keep working inside the tolerance: %+v", a)
 	}
-	if _, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok {
+	if _, _, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok {
 		t.Fatal("import refused inside tolerance")
 	}
 	r.advance(5 * time.Second)
@@ -206,7 +208,7 @@ func TestOutageToleranceSuspendAndResume(t *testing.T) {
 	if a[0].State != StateSuspended || a[0].BusID != "" || len(r.kernel.disconnected) != 1 {
 		t.Fatalf("expected suspension after tolerance: %+v %v", a, r.kernel.disconnected)
 	}
-	if _, ok := r.m.AuthorizeImport("alice", "1-1.1"); ok {
+	if _, _, ok := r.m.AuthorizeImport("alice", "1-1.1"); ok {
 		t.Fatal("suspended claim accepted an import")
 	}
 	r.grants.down = false
@@ -224,14 +226,14 @@ func TestPersistenceAndVersionWait(t *testing.T) {
 		r.m.Wait(context.Background(), v0)
 		close(done)
 	}()
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
+	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Wait did not return on change")
 	}
 	r.load(t)
-	if h := r.m.Holders("alice")["esp"]; h.AgentID != "alice" {
+	if h := r.m.Holders("alice")["upper-blue"]; h.AgentID != "alice" {
 		t.Fatalf("claim not restored: %+v", h)
 	}
 	// A connection change observed by Tick is published to waiters.
@@ -240,24 +242,6 @@ func TestPersistenceAndVersionWait(t *testing.T) {
 	r.advance(time.Second)
 	if v2, a := r.m.Workbench("alice"); v2 == v1 || a[0].State != StateConnected {
 		t.Fatalf("connection change not published: %d %d %+v", v1, v2, a)
-	}
-}
-
-func TestAbsentDeviceKeepsClaim(t *testing.T) {
-	r := newRig(t)
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
-	dev := r.inv["esp"]
-	delete(r.inv, "esp")
-	if _, a := r.m.Workbench("alice"); a[0].State != StateAbsent {
-		t.Fatalf("%+v", a)
-	}
-	if _, err := r.m.Claim("alice", "esp", "g1", r.now.Add(2*time.Hour)); err != nil {
-		t.Fatalf("holder refreshing an absent claim: %v", err)
-	}
-	dev.BusID = "1-1.4" // re-enumerated on another port
-	r.inv["esp"] = dev
-	if _, a := r.m.Workbench("alice"); a[0].State != StateWaiting || a[0].BusID != "1-1.4" {
-		t.Fatalf("%+v", a)
 	}
 }
 
@@ -283,83 +267,73 @@ func TestRefreshDuringCheckKeepsChecking(t *testing.T) {
 	r.grants = &slow.fakeGrants
 	r.load(t)
 	r.m.grants = slow
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
-	slow.during = func() { r.m.Claim("alice", "esp", "g2", r.now.Add(time.Hour)) }
+	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))
+	slow.during = func() { r.m.Claim("alice", "upper-blue", "g2", r.now.Add(time.Hour)) }
 	r.advance(5 * time.Second) // check of g1 runs; claim refreshed to g2 meanwhile
 	slow.active["g2"] = false
 	r.advance(10 * time.Second)
-	if _, ok := r.m.Holders("x")["esp"]; ok {
+	if _, ok := r.m.Holders("x")["upper-blue"]; ok {
 		t.Fatal("checks stopped after a refresh during an in-flight check")
 	}
 }
 
-// A board entering its bootloader re-enumerates on the same port under
-// another identity; the claim follows the port.
-func TestClaimFollowsItsPortThroughReenumeration(t *testing.T) {
+// A port claim lends whatever is on the port: nothing, a board that
+// re-enumerates under another identity, or several devices behind a hub.
+func TestPortClaimLendsWhateverIsPluggedIn(t *testing.T) {
 	r := newRig(t)
-	if _, err := r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour)); err != nil {
+	if _, err := r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	delete(r.inv, "esp")
-	r.inv["boot"] = hostusb.Device{ID: "boot", BusID: "1-1.1", Speed: "12"}
-
-	if _, a := r.m.Workbench("alice"); len(a) != 1 || a[0].DeviceID != "esp" || a[0].State != StateWaiting || a[0].BusID != "1-1.1" {
-		t.Fatalf("claim did not follow its port: %+v", a)
+	if _, a := r.m.Workbench("alice"); len(a) != 1 || a[0].State != StateEmpty || a[0].BusID != "" {
+		t.Fatalf("unplugged port: %+v", a)
 	}
-	if id, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok || id != "esp" {
-		t.Fatalf("import of the stand-in refused: %q %v", id, ok)
-	}
-	if h := r.m.Holders("bob")["boot"]; h.AgentID != "alice" || h.LentAs != "esp" {
-		t.Fatalf("stand-in not shown as held: %+v", h)
-	}
-	var held *HeldError
-	if _, err := r.m.Claim("bob", "boot", "g2", r.now.Add(time.Hour)); !errors.As(err, &held) || held.AgentID != "alice" {
-		t.Fatalf("another agent claimed the stand-in: %v", err)
+	if h := r.m.Holders("carol")["upper-blue"]; h.AgentID != "alice" || h.State != StateEmpty {
+		t.Fatalf("empty port still held: %+v", h)
 	}
 
-	// Persisted: a restart keeps following the same port.
-	r.load(t)
-	if id, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok || id != "esp" {
-		t.Fatalf("port not persisted: %q %v", id, ok)
+	// The board comes back as its bootloader.
+	r.inv["boot"] = hostusb.Device{ID: "boot", Port: "upper-blue", BusID: "1-1.1", Speed: "12"}
+	if _, a := r.m.Workbench("alice"); len(a) != 1 || a[0].DeviceID != "boot" || a[0].State != StateWaiting || a[0].BusID != "1-1.1" {
+		t.Fatalf("new identity not lent: %+v", a)
+	}
+	if port, id, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok || port != "upper-blue" || id != "boot" {
+		t.Fatalf("import refused: %q %q %v", port, id, ok)
+	}
+	if _, _, ok := r.m.AuthorizeImport("carol", "1-1.1"); ok {
+		t.Fatal("another agent imported from a held port")
+	}
+	if _, _, ok := r.m.AuthorizeImport("alice", "1-1.2"); ok {
+		t.Fatal("imported a device on a port it does not hold")
 	}
 
-	// Releasing either identity ends the claim and drops the connection.
-	if err := r.m.Release("alice", "boot"); err != nil {
+	// A hub on the port: every device behind it is lent.
+	delete(r.inv, "boot")
+	r.inv["a"] = hostusb.Device{ID: "a", Port: "upper-blue", BusID: "1-1.1.1"}
+	r.inv["b"] = hostusb.Device{ID: "b", Port: "upper-blue", BusID: "1-1.1.3"}
+	r.kernel.used["1-1.1.3"] = true
+	_, a := r.m.Workbench("alice")
+	if len(a) != 2 || a[0].BusID != "1-1.1.1" || a[0].State != StateWaiting || a[1].BusID != "1-1.1.3" || a[1].State != StateConnected {
+		t.Fatalf("devices behind a hub: %+v", a)
+	}
+	if h := r.m.Holders("alice")["upper-blue"]; h.State != StateConnected {
+		t.Fatalf("port with a connected device: %+v", h)
+	}
+	if err := r.m.Release("alice", "upper-blue"); err != nil {
 		t.Fatal(err)
 	}
-	if _, a := r.m.Workbench("alice"); len(a) != 0 {
-		t.Fatalf("claim survived release: %+v", a)
-	}
-	if got := r.kernel.disconnected; len(got) != 1 || got[0] != "1-1.1" {
-		t.Fatalf("disconnected %v", got)
+	if got := r.kernel.disconnected; len(got) != 2 || got[0] != "1-1.1.1" || got[1] != "1-1.1.3" {
+		t.Fatalf("release must drop every device on the port: %v", got)
 	}
 }
 
-func TestClaimFollowsOnlyItsLastPortAndNeverAnotherClaim(t *testing.T) {
+func TestClaimsOnUnconfiguredPortsAreDropped(t *testing.T) {
 	r := newRig(t)
-	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
-	dev := r.inv["esp"]
-	dev.BusID = "1-1.4" // replugged elsewhere: the claim moves with it
-	r.inv["esp"] = dev
-	r.advance(time.Second)
-	delete(r.inv, "esp")
-	r.inv["boot"] = hostusb.Device{ID: "boot", BusID: "1-1.4"}
-	r.inv["other"] = hostusb.Device{ID: "other", BusID: "1-1.1"}
-	if id, ok := r.m.AuthorizeImport("alice", "1-1.4"); !ok || id != "esp" {
-		t.Fatalf("did not follow the new port: %q %v", id, ok)
-	}
-	if _, ok := r.m.AuthorizeImport("alice", "1-1.1"); ok {
-		t.Fatal("followed the old port")
-	}
-
-	// An explicit claim on the stand-in wins over following it.
-	if _, err := r.m.Claim("alice", "boot", "g2", r.now.Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	if id, ok := r.m.AuthorizeImport("alice", "1-1.4"); !ok || id != "boot" {
-		t.Fatalf("explicit claim did not win: %q %v", id, ok)
-	}
-	if _, a := r.m.Workbench("alice"); a[0].DeviceID != "boot" || a[1].DeviceID != "esp" || a[1].State != StateAbsent {
-		t.Fatalf("%+v", a)
+	r.m.Claim("alice", "upper-black", "g1", r.now.Add(time.Hour))
+	rigPorts = []string{"upper-blue", "lower-blue"}
+	defer func() { rigPorts = []string{"upper-blue", "lower-blue", "upper-black"} }()
+	r.load(t)
+	if _, a := r.m.Workbench("alice"); len(a) != 0 {
+		t.Fatalf("claim on a removed port survived: %+v", a)
 	}
 }

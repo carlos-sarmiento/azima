@@ -23,7 +23,7 @@ import (
 const (
 	ServiceID  = "azima"
 	CapList    = "usb.list"
-	CapDevice  = "usb.device"
+	CapPort    = "usb.port"
 	MinTTL     = 5 * 60
 	MaxTTL     = 72 * 60 * 60
 	version    = "nebartva.request-authorization.v1"
@@ -81,9 +81,9 @@ func (a *Authorizer) SetHTTPClient(c *http.Client) {
 }
 
 // Payload returns the canonical capability payload.
-func Payload(capability, deviceID string) map[string]string {
-	if capability == CapDevice {
-		return map[string]string{"device": deviceID}
+func Payload(capability, port string) map[string]string {
+	if capability == CapPort {
+		return map[string]string{"port": port}
 	}
 	return map[string]string{"resource": listTarget}
 }
@@ -124,11 +124,11 @@ func ValidAgentID(id string) bool {
 
 // Authorize forwards the exact observed request plus the capability to the
 // authority. Identity claims are read only after the authority allows it.
-func (a *Authorizer) Authorize(ctx context.Context, r *http.Request, body []byte, capability, deviceID string) (Decision, int) {
-	if capability != CapList && capability != CapDevice {
+func (a *Authorizer) Authorize(ctx context.Context, r *http.Request, body []byte, capability, port string) (Decision, int) {
+	if capability != CapList && capability != CapPort {
 		return Decision{}, http.StatusForbidden
 	}
-	return a.check(ctx, r, body, capability, Payload(capability, deviceID), false)
+	return a.check(ctx, r, body, capability, Payload(capability, port), false)
 }
 
 // AuthenticateIdentity verifies request identity without asking for a grant.
@@ -242,9 +242,9 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 	if d.GrantID == "" || d.Scope != "agent" || d.Reason != "" || (expires != nil && *expires <= now) {
 		return Decision{}, http.StatusServiceUnavailable
 	}
-	// Device access is never standing; a standing decision would mean the
+	// Port access is never standing; a standing decision would mean the
 	// authority and this service disagree about the capability contract.
-	if capability == CapDevice && expires == nil {
+	if capability == CapPort && expires == nil {
 		return Decision{}, http.StatusServiceUnavailable
 	}
 	agentID, err := attestedAgent(attestation)
@@ -345,12 +345,12 @@ func (a *Authorizer) callbackAuthorized(r *http.Request) bool {
 	return err == nil && subtle.ConstantTimeCompare(want[:], got[:]) == 1
 }
 
-// DeviceLookup returns a human label for a device ID currently known to the
-// inventory.
-type DeviceLookup func(deviceID string) (label string, ok bool)
+// PortLookup describes what is plugged into a configured port right now; ok
+// is false for unknown ports.
+type PortLookup func(port string) (plugged string, ok bool)
 
 // ValidateHandler is Nebartva's grant validation callback.
-func (a *Authorizer) ValidateHandler(lookup DeviceLookup) http.HandlerFunc {
+func (a *Authorizer) ValidateHandler(lookup PortLookup) http.HandlerFunc {
 	type option struct {
 		Label      string `json:"label,omitempty"`
 		Scope      string `json:"scope"`
@@ -395,20 +395,20 @@ func (a *Authorizer) ValidateHandler(lookup DeviceLookup) http.HandlerFunc {
 				return
 			}
 			payload = Payload(CapList, "")
-			title, summary = "List Azima USB devices", "See which USB devices the Azima host can lend and who holds them. Does not grant access to any device."
+			title, summary = "List Azima USB ports", "See the Azima host's USB ports, what is plugged into each, and who holds them. Does not grant access to any port."
 			if !input.Requested.Standing {
 				alternatives = append(alternatives, option{Label: "Standing", Scope: "agent", Standing: true})
 			}
-		case CapDevice:
-			device := input.Payload["device"]
-			label, known := lookup(device)
+		case CapPort:
+			port := input.Payload["port"]
+			plugged, known := lookup(port)
 			if len(input.Payload) != 1 || !known || input.Requested.Standing || *ttl < MinTTL || *ttl > MaxTTL {
 				invalid()
 				return
 			}
-			payload = Payload(CapDevice, device)
-			title = "Use USB device " + device
-			summary = fmt.Sprintf("Attach %s to %s's Azima workbench. The agent may attach and release it until the grant ends; the device is disconnected when the grant is revoked or expires.", label, input.AgentID)
+			payload = Payload(CapPort, port)
+			title = "Use the " + port + " USB port"
+			summary = fmt.Sprintf("Lend the %s USB port, and anything plugged into it while the grant lasts, to %s's Azima workbench. Plugged in now: %s. The agent may attach and release the port until the grant ends; everything on it is disconnected when the grant is revoked or expires.", port, input.AgentID, plugged)
 			for _, alt := range []struct {
 				label string
 				ttl   int64

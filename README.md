@@ -1,21 +1,30 @@
 # Azima
 
 Azima (Swahili *-azima*: to lend or borrow an object that must be returned)
-lends physical USB devices plugged into a small USB host to agents' Kata
-workbenches over USB/IP. Every use is authorized by a Nebartva grant, and the
-USB host is the single enforcement point.
+lends the USB ports of a small USB host, and every device plugged into them,
+to agents' Kata workbenches over USB/IP. Every use is authorized by a
+Nebartva grant for a named port, and the USB host is the single enforcement
+point.
+
+Grants are per port because a port is what Azima can actually control: a
+board changes its USB identity when it enters a bootloader, and a hub puts
+several devices behind one port. Ports are named where they sit on the host
+(on a Raspberry Pi 4: `upper-blue`, `lower-blue`, `upper-black`,
+`lower-black`), so people and agents describe them the same way.
 
 One static binary has two modes:
 
 - `azima host` runs in a privileged container on the USB host
   (`ghcr.io/carlos-sarmiento/azima`, published by CI for amd64 and arm64). It
-  lists shareable devices, serves the MCP tools, tracks claims, checks grants,
-  and hands authenticated USB/IP connections to the kernel. The host only
+  lists its ports and what is plugged into them, serves the MCP tools, tracks
+  port claims, checks grants, and hands authenticated USB/IP connections to
+  the kernel. The host only
   loads the `usbip-host` module; kernel uevents reach the container on a
   bridge network, so hot-plug detection works unchanged.
 - `azima guest` runs inside each workbench. It follows the host's view of
-  that workbench's claims and keeps each claimed device attached through
-  `vhci_hcd`.
+  that workbench's claimed ports and keeps every device on them attached
+  through `vhci_hcd`, linking each tty into `/dev` so serial tools find it
+  with its USB VID/PID.
 
 ## How a device reaches a workbench
 
@@ -26,7 +35,8 @@ workbench kernel ⇄ socketpair ⇄ azima guest ══TLS══ TLS proxy (USB h
 
 A TLS proxy terminates TLS on the USB host and forwards plain TCP locally. The
 workbench sends `AZIMA/1 <workbench-token>` and a standard `OP_REQ_IMPORT`;
-the host accepts only a device claimed by that workbench's agent and gives
+the host accepts only a device on a port claimed by that workbench's agent
+and gives
 the accepted socket to the kernel. The workbench kernel cannot speak TLS, so
 the guest splices between TLS and a local socket pair whose other end is
 attached to `vhci_hcd`.
@@ -35,20 +45,25 @@ attached to `vhci_hcd`.
 
 MCP endpoint: `POST /mcp`. Tools:
 
-| Tool             | Nebartva capability                        |
-| ---------------- | ------------------------------------------ |
-| `list_devices`   | `usb.list`, payload `{"resource":"azima"}` |
-| `attach_device`  | `usb.device`, payload `{"device":"<id>"}`  |
-| `release_device` | identity only; the caller must hold it     |
+| Tool           | Nebartva capability                        |
+| -------------- | ------------------------------------------ |
+| `list_ports`   | `usb.list`, payload `{"resource":"azima"}` |
+| `attach_port`  | `usb.port`, payload `{"port":"<name>"}`    |
+| `release_port` | identity only; the caller must hold it     |
 
-- `usb.list` grants may be standing. `usb.device` grants are finite, 300 to
-  259,200 seconds.
-- `release_device` ends the claim but never the grant.
+- `list_ports` shows every configured port, the devices on it (vendor,
+  product, serial, bus ID), and who holds it.
+- `usb.list` grants may be standing. `usb.port` grants are finite, 300 to
+  259,200 seconds, and cover everything plugged into the port while they
+  last.
+- `release_port` ends the claim but never the grant.
 - A grant that is released, revoked, or expired ends the claim and drops the
   connection. Grants are checked every 5 seconds per claim. If Nebartva is
   unreachable for more than 5 minutes the claim is suspended and resumes
   automatically.
-- Other agents' claims are visible in `list_devices` as `held_by`.
+- Other agents' claims are visible in `list_ports` as `held_by`.
+- The host config names the ports (`usb.ports`: name to bus IDs); only
+  devices on or behind a named port are lendable.
 
 The embedded skill (`internal/mcp/skills/azima/SKILL.md`) documents the
 workflow for agents.

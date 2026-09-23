@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -49,13 +50,13 @@ type Guest struct {
 }
 
 type session struct {
-	deviceID, busID string
-	cancel          context.CancelFunc
-	done            chan struct{}
-	started         time.Time
-	port            int
-	localBusID      string
-	ttys            []string
+	port, deviceID, busID string
+	cancel                context.CancelFunc
+	done                  chan struct{}
+	started               time.Time
+	vhciPort              int
+	localBusID            string
+	ttys                  []string
 }
 
 type retry struct {
@@ -143,7 +144,7 @@ func (g *Guest) follow(ctx context.Context) {
 		delay, first, since = time.Second, false, state.Version
 		desired := map[string]claims.Attachment{}
 		for _, a := range state.Attachments {
-			desired[a.DeviceID] = a
+			desired[key(a)] = a
 		}
 		g.mu.Lock()
 		g.desired = desired
@@ -173,6 +174,10 @@ func (g *Guest) fetch(ctx context.Context, url string) (hostState, error) {
 	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&s)
 	return s, err
 }
+
+// key identifies one device on one port; an empty or suspended port has no
+// device.
+func key(a claims.Attachment) string { return a.Port + "/" + a.DeviceID }
 
 func wanted(a claims.Attachment) bool {
 	return (a.State == claims.StateWaiting || a.State == claims.StateConnected) && usbip.ValidBusID(a.BusID)
@@ -213,13 +218,13 @@ func (g *Guest) reconcile(ctx context.Context) {
 		}
 		r.next = now.Add(r.delay)
 		sctx, cancel := context.WithCancel(ctx)
-		s := &session{deviceID: id, busID: a.BusID, cancel: cancel, done: make(chan struct{}), started: now, port: -1}
+		s := &session{port: a.Port, deviceID: a.DeviceID, busID: a.BusID, cancel: cancel, done: make(chan struct{}), started: now, vhciPort: -1}
 		g.sessions[id] = s
 		go func() {
 			defer close(s.done)
 			defer g.poke()
 			if err := g.runSession(sctx, s); err != nil && sctx.Err() == nil {
-				g.log.Warn("session ended", "device", id, "busid", s.busID, "error", err)
+				g.log.Warn("session ended", "port", s.port, "device", s.deviceID, "busid", s.busID, "error", err)
 			}
 		}()
 	}
@@ -270,9 +275,9 @@ func (g *Guest) runSession(ctx context.Context, s *session) error {
 		return err
 	}
 	defer g.detach(port, dev.DevID())
-	g.log.Info("device attached", "device", s.deviceID, "busid", s.busID, "vhci_port", port)
+	g.log.Info("device attached", "port", s.port, "device", s.deviceID, "busid", s.busID, "vhci_port", port)
 	g.mu.Lock()
-	s.port = port
+	s.vhciPort = port
 	g.mu.Unlock()
 	go g.discoverTTYs(ctx, s)
 
@@ -303,7 +308,7 @@ func (g *Guest) detach(port int, devID uint32) {
 // discoverTTYs waits for the kernel to enumerate the device's tty nodes.
 func (g *Guest) discoverTTYs(ctx context.Context, s *session) {
 	for i := 0; i < 50 && ctx.Err() == nil; i++ {
-		p, err := g.vhci.Port(s.port)
+		p, err := g.vhci.Port(s.vhciPort)
 		if err == nil && p.LocalBusID != "" {
 			if ttys := g.vhci.TTYs(p.LocalBusID); len(ttys) > 0 && g.shareTTYs(ttys) {
 				g.mu.Lock()
@@ -342,37 +347,46 @@ func (g *Guest) shareTTYs(ttys []string) bool {
 }
 
 type statusEntry struct {
-	DeviceID string   `json:"device_id"`
+	Port     string   `json:"port"`
+	DeviceID string   `json:"device_id,omitempty"`
 	State    string   `json:"state"`
 	VHCIPort *int     `json:"vhci_port,omitempty"`
 	TTYs     []string `json:"ttys,omitempty"`
 }
 
-// writeStatus publishes status.json and /run/azima/dev/<device>/<tty> links
-// when they change.
+// writeStatus publishes status.json, /run/azima/dev/<port>/<tty> links, and
+// the tty links in TTYLinkDir when they change.
 func (g *Guest) writeStatus() {
 	g.mu.Lock()
 	entries := []statusEntry{}
 	links := map[string][]string{}
+	var ttys []string
 	for id, a := range g.desired {
-		e := statusEntry{DeviceID: id, State: a.State}
-		if s, ok := g.sessions[id]; ok && s.port >= 0 {
-			port := s.port
+		e := statusEntry{Port: a.Port, DeviceID: a.DeviceID, State: a.State}
+		if s, ok := g.sessions[id]; ok && s.vhciPort >= 0 {
+			port := s.vhciPort
 			e.VHCIPort = &port
 			for _, t := range s.ttys {
-				e.TTYs = append(e.TTYs, filepath.Join(g.cfg.DevDir, t))
-				links[id] = append(links[id], t)
+				e.TTYs = append(e.TTYs, g.ttyPath(t))
+				links[a.Port] = append(links[a.Port], t)
+				ttys = append(ttys, t)
 			}
 		}
 		entries = append(entries, e)
 	}
 	g.mu.Unlock()
-	sort.Slice(entries, func(i, j int) bool { return entries[i].DeviceID < entries[j].DeviceID })
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Port != entries[j].Port {
+			return entries[i].Port < entries[j].Port
+		}
+		return entries[i].DeviceID < entries[j].DeviceID
+	})
 	b, _ := json.MarshalIndent(map[string]any{"attachments": entries}, "", "  ")
 	if string(b) == g.lastStatus {
 		return
 	}
 	g.lastStatus = string(b)
+	g.linkTTYs(ttys)
 	tmp := filepath.Join(g.cfg.RunDir, ".status.json.tmp")
 	if os.WriteFile(tmp, append(b, '\n'), 0o644) == nil {
 		os.Rename(tmp, filepath.Join(g.cfg.RunDir, "status.json"))
@@ -384,8 +398,8 @@ func (g *Guest) writeStatus() {
 			os.RemoveAll(filepath.Join(devDir, e.Name()))
 		}
 	}
-	for id, ttys := range links {
-		dir := filepath.Join(devDir, id)
+	for port, ttys := range links {
+		dir := filepath.Join(devDir, port)
 		os.MkdirAll(dir, 0o755)
 		want := map[string]bool{}
 		for _, t := range ttys {
@@ -402,6 +416,49 @@ func (g *Guest) writeStatus() {
 			if !want[e.Name()] {
 				os.Remove(filepath.Join(dir, e.Name()))
 			}
+		}
+	}
+}
+
+// ttyPath is the path agents should open: the TTYLinkDir link when enabled.
+func (g *Guest) ttyPath(tty string) string {
+	if g.cfg.TTYLinkDir != "" && g.cfg.TTYLinkDir != g.cfg.DevDir {
+		return filepath.Join(g.cfg.TTYLinkDir, tty)
+	}
+	return filepath.Join(g.cfg.DevDir, tty)
+}
+
+// linkTTYs keeps a TTYLinkDir symlink for each attached tty so tools that
+// enumerate /dev/tty* (pyserial, esptool) find it and its USB VID/PID. Only
+// links pointing into DevDir are ever replaced or removed.
+func (g *Guest) linkTTYs(ttys []string) {
+	dir := g.cfg.TTYLinkDir
+	if dir == "" || dir == g.cfg.DevDir {
+		return
+	}
+	want := map[string]bool{}
+	for _, t := range ttys {
+		want[t] = true
+		link, node := filepath.Join(dir, t), filepath.Join(g.cfg.DevDir, t)
+		target, err := os.Readlink(link)
+		switch {
+		case err == nil && target == node:
+		case err == nil && strings.HasPrefix(target, g.cfg.DevDir+"/"):
+			os.Remove(link)
+			fallthrough
+		case errors.Is(err, os.ErrNotExist):
+			if err := os.Symlink(node, link); err != nil {
+				g.log.Warn("tty link", "link", link, "error", err)
+			}
+		default:
+			g.log.Warn("tty link: path is taken", "link", link)
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		link := filepath.Join(dir, e.Name())
+		if target, err := os.Readlink(link); err == nil && !want[e.Name()] && strings.HasPrefix(target, g.cfg.DevDir+"/") {
+			os.Remove(link)
 		}
 	}
 }

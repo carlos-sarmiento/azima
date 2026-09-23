@@ -2,3 +2,5 @@
 api_url: https://azima.example.com
 usbip_address: azima-usbip.example.com:443
 token: <secret workbench token>
+# Kata workbenches pass --dev-dir and --tty-link-dir /dev on the command line:
+# attached ttys are linked into /dev so pyserial and esptool find them.

@@ -58,10 +58,11 @@ func TestScanClassifiesExternalDevices(t *testing.T) {
 		{busID: "1-1.1", attrs: dev("303A", "1001", map[string]string{"serial": "7C:9E:BD:4A", "product": "USB JTAG"}), connect: "hotplug", driver: "usb"},
 		{busID: "1-1.2", attrs: dev("10c4", "ea60", nil), connect: "unknown"},                 // no serial
 		{busID: "1-1.3", attrs: dev("0424", "ec00", nil)},                                     // default deny
-		{busID: "1-1.4", attrs: dev("046d", "c52b", nil), connect: "hardwired"},               // integral
-		{busID: "1-1.5", attrs: dev("1234", "5678", map[string]string{"removable": "fixed"})}, // integral
-		{busID: "1-1.6", attrs: dev("aaaa", "bbbb", nil)},                                     // config deny by port
+		{busID: "1-1.4", attrs: dev("046d", "c52b", nil), connect: "hardwired"},               // not a named port
+		{busID: "1-1.6", attrs: dev("aaaa", "bbbb", nil)},                                     // config deny by bus ID
 		{busID: "1-1.7", attrs: dev("cccc", "dddd", nil)},                                     // config deny by vid:pid
+		{busID: "1-1.8", attrs: dev("05e3", "0610", map[string]string{"bDeviceClass": "09"})}, // external hub
+		{busID: "1-1.8.2", attrs: dev("0403", "6001", map[string]string{"serial": "FT1"})},    // behind the hub
 	})
 	// A device imported over USB/IP sits under vhci_hcd; it must never be re-lent.
 	vhciDev := filepath.Join(root, "sys/devices/platform/vhci_hcd.0/usb3/3-1")
@@ -70,11 +71,12 @@ func TestScanClassifiesExternalDevices(t *testing.T) {
 		os.WriteFile(filepath.Join(vhciDev, k), []byte(v), 0o644)
 	}
 	os.Symlink(vhciDev, filepath.Join(root, "sys/bus/usb/devices/3-1"))
-	got, err := Sysfs{Root: root, Deny: []string{"1-1.6", "CCCC:DDDD"}}.Scan()
+	ports := map[string][]string{"upper-blue": {"1-1.1", "2-1"}, "lower-blue": {"1-1.2"}, "black": {"1-1.3", "1-1.6", "1-1.7", "1-1.8"}}
+	got, err := Sysfs{Root: root, Deny: []string{"1-1.6", "CCCC:DDDD"}, Ports: ports}.Scan()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"10c4-ea60-p1-1.2", "303a-1001-7C9EBD4A"}
+	want := []string{"0403-6001-FT1", "10c4-ea60-p1-1.2", "303a-1001-7C9EBD4A"}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v", got)
 	}
@@ -83,8 +85,20 @@ func TestScanClassifiesExternalDevices(t *testing.T) {
 			t.Errorf("device %d: got %q want %q", i, d.ID, want[i])
 		}
 	}
-	if got[1].Driver != "usb" || got[1].Label() != "USB JTAG (303a:1001, serial 7C:9E:BD:4A, port 1-1.1)" {
-		t.Errorf("unexpected %+v / %q", got[1], got[1].Label())
+	if got[2].Driver != "usb" || got[2].Port != "upper-blue" || got[2].Label() != "USB JTAG (303a:1001, serial 7C:9E:BD:4A, upper-blue port)" {
+		t.Errorf("unexpected %+v / %q", got[2], got[2].Label())
+	}
+	if got[0].Port != "black" || got[0].BusID != "1-1.8.2" {
+		t.Errorf("device behind a hub not lent with its port: %+v", got[0])
+	}
+}
+
+func TestPortOf(t *testing.T) {
+	ports := map[string][]string{"upper-blue": {"1-1.1", "2-1"}}
+	for busID, want := range map[string]string{"1-1.1": "upper-blue", "2-1": "upper-blue", "1-1.1.4": "upper-blue", "1-1.10": "", "2-10": "", "1-1.2": ""} {
+		if got, _ := PortOf(ports, busID); got != want {
+			t.Errorf("%s: got %q want %q", busID, got, want)
+		}
 	}
 }
 

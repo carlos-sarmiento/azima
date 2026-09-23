@@ -13,10 +13,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/carlos-sarmiento/azima/internal/usbip"
 )
 
 type Duration struct{ time.Duration }
@@ -45,8 +48,14 @@ type Host struct {
 	} `yaml:"workbenches"`
 	USB struct {
 		Deny []string `yaml:"deny"`
+		// Ports names the lendable physical ports: name -> the bus IDs the
+		// port enumerates as (a USB 3 port has a USB 2 and a USB 3 bus ID).
+		// A port lends every device on or behind it.
+		Ports map[string][]string `yaml:"ports"`
 	} `yaml:"usb"`
 }
+
+var portName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // WorkbenchTokens maps sha256(token) hex to agent ID.
 func (h Host) WorkbenchTokens() map[string]string {
@@ -72,6 +81,28 @@ func (h *Host) validate() error {
 		}
 		seen[w.AgentID] = true
 	}
+	if len(h.USB.Ports) == 0 {
+		return errors.New("usb.ports must name at least one lendable port")
+	}
+	owner := map[string]string{}
+	for name, busIDs := range h.USB.Ports {
+		if !portName.MatchString(name) || len(busIDs) == 0 {
+			return fmt.Errorf("usb.ports: %q needs a lowercase name and at least one bus ID", name)
+		}
+		for _, b := range busIDs {
+			if !usbip.ValidBusID(b) || owner[b] != "" {
+				return fmt.Errorf("usb.ports.%s: bus ID %q is invalid or already used", name, b)
+			}
+			owner[b] = name
+		}
+	}
+	for b, name := range owner {
+		for other, otherName := range owner {
+			if otherName != name && strings.HasPrefix(b, other+".") {
+				return fmt.Errorf("usb.ports: %s (%s) sits behind %s (%s)", b, name, other, otherName)
+			}
+		}
+	}
 	return nil
 }
 
@@ -89,6 +120,10 @@ type Guest struct {
 	// TTYGroup owns attached tty nodes (mode 0660) so the unprivileged
 	// workbench user can open them. Skipped when the group does not exist.
 	TTYGroup string `yaml:"tty_group"`
+	// TTYLinkDir, when set, receives a symlink per attached tty (the
+	// workbench uses /dev) so tools that enumerate /dev/tty* (pyserial,
+	// esptool) find the device and its USB VID/PID.
+	TTYLinkDir string `yaml:"tty_link_dir"`
 }
 
 func (g *Guest) validate() error {
