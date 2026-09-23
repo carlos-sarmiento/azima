@@ -94,8 +94,13 @@ func (c Controller) Attach(fd uintptr, dev usbip.Device) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	free := false
 	for _, p := range ports {
 		if p.Hub != hub || p.Status != PortFree {
+			continue
+		}
+		free = true
+		if c.residual(p, ports) {
 			continue
 		}
 		value := fmt.Sprintf("%d %d %d %d", p.Number, fd, dev.DevID(), dev.Speed)
@@ -104,7 +109,44 @@ func (c Controller) Attach(fd uintptr, dev usbip.Device) (int, error) {
 		}
 		return p.Number, nil
 	}
+	if free {
+		return 0, fmt.Errorf("every free %s vhci port still holds its previous device", hub)
+	}
 	return 0, fmt.Errorf("no free %s vhci port", hub)
+}
+
+// residual reports whether the USB core still holds the device last attached
+// to p: after a disconnect its drivers may still be cancelling URBs (a serial
+// tool had the tty busy). vhci routes those cancellations by port, so a new
+// device on the same port receives them; its host never saw those URBs, the
+// old teardown waits forever, and the hub never enumerates the new device.
+func (c Controller) residual(p Port, ports []Port) bool {
+	index := 0 // p's position among its hub's ports
+	for _, q := range ports {
+		if q.Hub == p.Hub && q.Number < p.Number {
+			index++
+		}
+	}
+	roots, _ := filepath.Glob(filepath.Join(c.dir(), "usb*"))
+	for _, root := range roots {
+		speed, err1 := os.ReadFile(filepath.Join(root, "speed"))
+		bus, err2 := os.ReadFile(filepath.Join(root, "busnum"))
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		hub := "hs"
+		if mbps, _ := strconv.Atoi(strings.TrimSpace(string(speed))); mbps >= 5000 {
+			hub = "ss"
+		}
+		if hub != p.Hub {
+			continue
+		}
+		child := fmt.Sprintf("%s-%d", strings.TrimSpace(string(bus)), index+1)
+		if _, err := os.Stat(filepath.Join(root, child)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (c Controller) Detach(port int) error {

@@ -340,13 +340,14 @@ func gadgetBusID() string {
 	return ""
 }
 
-// reidentify re-enumerates the gadget under another product ID and serial.
-func reidentify(product, serial string) {
+// reidentify re-enumerates the gadget under another product ID and serial
+// after gap unplugged.
+func reidentify(product, serial string, gap time.Duration) {
 	gadget := filepath.Dir(udc)
 	must(os.WriteFile(udc, []byte("\n"), 0))
 	must(os.WriteFile(gadget+"/idProduct", []byte(product), 0))
 	must(os.WriteFile(gadget+"/strings/0x409/serialnumber", []byte(serial), 0))
-	time.Sleep(time.Second)
+	time.Sleep(gap)
 	must(os.WriteFile(udc, []byte("dummy_udc.0"), 0))
 }
 
@@ -549,12 +550,39 @@ usb:
 
 	// Entering a bootloader changes the identity too (an ESP32-S3 goes from
 	// its board vendor's IDs to Espressif's); the port stays lent.
-	reidentify("0x0105", "AZIMABOOT")
+	reidentify("0x0105", "AZIMABOOT", time.Second)
 	check("port keeps lending through a new identity", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2b") == nil }))
 	who, _ = heldBy("carol")
 	check("new identity listed on the held port", who == "alice" && slices.Contains(portDevices("carol"), "1d6b-0105-AZIMABOOT"), who, portDevices("carol"))
-	reidentify("0x0104", "AZIMAE2E")
+	reidentify("0x0104", "AZIMAE2E", time.Second)
 	check("original identity reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2c") == nil }))
+	// An ESP32-S3 is back in its bootloader about half a second after esptool
+	// resets it; the workbench must enumerate a reattach that fast.
+	reidentify("0x0105", "AZIMABOOT", 150*time.Millisecond)
+	check("fast identity change reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2d") == nil }))
+	reidentify("0x0104", "AZIMAE2E", 150*time.Millisecond)
+	check("fast change back reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2e") == nil }))
+	// As esptool does: the tty is open and busy when the board resets.
+	busy := raw(guestTTY())
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				busy.Write([]byte("sync"))
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	reidentify("0x0105", "AZIMABOOT", 150*time.Millisecond)
+	close(stop)
+	check("identity change with the tty busy reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2f") == nil }))
+	busy.Close()
+	reidentify("0x0104", "AZIMAE2E", 150*time.Millisecond)
+	check("change back after a busy tty reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2g") == nil }))
 
 	auth.setDown(true)
 	time.Sleep(12 * time.Second)
