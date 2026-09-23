@@ -306,6 +306,28 @@ func heldBy(agent string) (string, string) {
 	return "", "missing"
 }
 
+// holderOf returns id's held_by as agent sees it in list_devices.
+func holderOf(agent, id string) map[string]any {
+	_, res, _ := tool(agent, "list_devices", map[string]any{})
+	for _, d := range asList(res["devices"]) {
+		if m := d.(map[string]any); m["device_id"] == id {
+			h, _ := m["held_by"].(map[string]any)
+			return h
+		}
+	}
+	return nil
+}
+
+// reidentify re-enumerates the gadget under another product ID and serial.
+func reidentify(product, serial string) {
+	gadget := filepath.Dir(udc)
+	must(os.WriteFile(udc, []byte("\n"), 0))
+	must(os.WriteFile(gadget+"/idProduct", []byte(product), 0))
+	must(os.WriteFile(gadget+"/strings/0x409/serialnumber", []byte(serial), 0))
+	time.Sleep(time.Second)
+	must(os.WriteFile(udc, []byte("dummy_udc.0"), 0))
+}
+
 func asList(v any) []any { l, _ := v.([]any); return l }
 
 // ---- workbench status and serial I/O
@@ -492,6 +514,15 @@ workbenches:
 	time.Sleep(time.Second)
 	must(os.WriteFile(udc, []byte("dummy_udc.0"), 0))
 	check("reconnects after re-enumeration", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2") == nil }))
+
+	// Entering a bootloader changes the identity too (an ESP32-S3 goes from
+	// its board vendor's IDs to Espressif's): the claim follows the port.
+	reidentify("0x0105", "AZIMABOOT")
+	check("claim follows its port through a new identity", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2b") == nil }))
+	h := holderOf("carol", "1d6b-0105-AZIMABOOT")
+	check("stand-in listed as lent", h["agent_id"] == "alice" && h["lent_as"] == deviceID, h)
+	reidentify("0x0104", "AZIMAE2E")
+	check("original identity reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2c") == nil }))
 
 	auth.setDown(true)
 	time.Sleep(12 * time.Second)

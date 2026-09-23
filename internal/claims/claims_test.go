@@ -292,3 +292,74 @@ func TestRefreshDuringCheckKeepsChecking(t *testing.T) {
 		t.Fatal("checks stopped after a refresh during an in-flight check")
 	}
 }
+
+// A board entering its bootloader re-enumerates on the same port under
+// another identity; the claim follows the port.
+func TestClaimFollowsItsPortThroughReenumeration(t *testing.T) {
+	r := newRig(t)
+	if _, err := r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	delete(r.inv, "esp")
+	r.inv["boot"] = hostusb.Device{ID: "boot", BusID: "1-1.1", Speed: "12"}
+
+	if _, a := r.m.Workbench("alice"); len(a) != 1 || a[0].DeviceID != "esp" || a[0].State != StateWaiting || a[0].BusID != "1-1.1" {
+		t.Fatalf("claim did not follow its port: %+v", a)
+	}
+	if id, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok || id != "esp" {
+		t.Fatalf("import of the stand-in refused: %q %v", id, ok)
+	}
+	if h := r.m.Holders("bob")["boot"]; h.AgentID != "alice" || h.LentAs != "esp" {
+		t.Fatalf("stand-in not shown as held: %+v", h)
+	}
+	var held *HeldError
+	if _, err := r.m.Claim("bob", "boot", "g2", r.now.Add(time.Hour)); !errors.As(err, &held) || held.AgentID != "alice" {
+		t.Fatalf("another agent claimed the stand-in: %v", err)
+	}
+
+	// Persisted: a restart keeps following the same port.
+	r.load(t)
+	if id, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok || id != "esp" {
+		t.Fatalf("port not persisted: %q %v", id, ok)
+	}
+
+	// Releasing either identity ends the claim and drops the connection.
+	if err := r.m.Release("alice", "boot"); err != nil {
+		t.Fatal(err)
+	}
+	if _, a := r.m.Workbench("alice"); len(a) != 0 {
+		t.Fatalf("claim survived release: %+v", a)
+	}
+	if got := r.kernel.disconnected; len(got) != 1 || got[0] != "1-1.1" {
+		t.Fatalf("disconnected %v", got)
+	}
+}
+
+func TestClaimFollowsOnlyItsLastPortAndNeverAnotherClaim(t *testing.T) {
+	r := newRig(t)
+	r.m.Claim("alice", "esp", "g1", r.now.Add(time.Hour))
+	dev := r.inv["esp"]
+	dev.BusID = "1-1.4" // replugged elsewhere: the claim moves with it
+	r.inv["esp"] = dev
+	r.advance(time.Second)
+	delete(r.inv, "esp")
+	r.inv["boot"] = hostusb.Device{ID: "boot", BusID: "1-1.4"}
+	r.inv["other"] = hostusb.Device{ID: "other", BusID: "1-1.1"}
+	if id, ok := r.m.AuthorizeImport("alice", "1-1.4"); !ok || id != "esp" {
+		t.Fatalf("did not follow the new port: %q %v", id, ok)
+	}
+	if _, ok := r.m.AuthorizeImport("alice", "1-1.1"); ok {
+		t.Fatal("followed the old port")
+	}
+
+	// An explicit claim on the stand-in wins over following it.
+	if _, err := r.m.Claim("alice", "boot", "g2", r.now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := r.m.AuthorizeImport("alice", "1-1.4"); !ok || id != "boot" {
+		t.Fatalf("explicit claim did not win: %q %v", id, ok)
+	}
+	if _, a := r.m.Workbench("alice"); a[0].DeviceID != "boot" || a[1].DeviceID != "esp" || a[1].State != StateAbsent {
+		t.Fatalf("%+v", a)
+	}
+}

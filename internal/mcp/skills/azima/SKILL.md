@@ -75,9 +75,13 @@ Ask for the shortest `usb.device` grant that covers the work.
    it expires. Release the grant with Nebartva `release_grant` only after
    releasing the device.
 
-Boards that re-enumerate (for example when entering a bootloader) are
-reattached automatically; check `workbench status` again because the tty name
-may change.
+Boards that re-enumerate are reattached automatically, including when they
+come back under another USB identity: an ESP32-S3 entering its bootloader
+turns from the board vendor's IDs into Espressif's. Your claim follows the
+physical port, so one `usb.device` grant covers both; `list_devices` shows the
+stand-in identity as held by you with `lent_as` naming your device. Check
+`workbench status` again after a reset because the tty name may change, and
+release with either device ID.
 
 ## Troubleshooting
 
