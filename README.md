@@ -7,9 +7,12 @@ USB host is the single enforcement point.
 
 One static binary has two modes:
 
-- `azima host` runs as a systemd service on the USB host. It lists
-  shareable devices, serves the MCP tools, tracks claims, checks grants, and
-  hands authenticated USB/IP connections to the kernel.
+- `azima host` runs in a privileged container on the USB host
+  (`ghcr.io/carlos-sarmiento/azima`, published by CI for amd64 and arm64). It
+  lists shareable devices, serves the MCP tools, tracks claims, checks grants,
+  and hands authenticated USB/IP connections to the kernel. The host only
+  loads the `usbip-host` module; kernel uevents reach the container on a
+  bridge network, so hot-plug detection works unchanged.
 - `azima guest` runs inside each workbench. It follows the host's view of
   that workbench's claims and keeps each claimed device attached through
   `vhci_hcd`.
@@ -67,7 +70,10 @@ The USB/IP listener is separate (`listen.usbip`).
 Both modes read strict YAML from `--config FILE` (mode 0600) or from Kalip
 with `--config-url` and `--config-token-file` (or the `AZIMA_CONFIG*`
 environment variables). See `deploy/host.example.yaml` and
-`deploy/guest.example.yaml`. `deploy/azima.service` is the host unit.
+`deploy/guest.example.yaml`. The host container needs `--privileged` (sysfs
+writes for `usbip-host` and `usbip_sockfd`), a volume at `/var/lib/azima`, and
+a TLS proxy in front: HTTP to port 8740 and a TLS-terminating TCP
+route to port 8741.
 
 ## Workbench image
 

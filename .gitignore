@@ -2,3 +2,4 @@
 /dist/
 /spike/spike
 /test/vm/out/
+__pycache__/

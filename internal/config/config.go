@@ -135,6 +135,9 @@ type Source struct {
 }
 
 func (s Source) read(ctx context.Context) ([]byte, error) {
+	if s.URL == "" && s.File == "" {
+		return nil, errors.New("no configuration: set AZIMA_CONFIG_URL and AZIMA_CONFIG_TOKEN_FILE (Kalip) or AZIMA_CONFIG (file)")
+	}
 	if s.URL == "" {
 		info, err := os.Stat(s.File)
 		if err != nil {

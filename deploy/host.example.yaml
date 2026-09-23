@@ -1,7 +1,7 @@
 # azima host configuration (served by Kalip; secrets live in the sops overlay).
 listen:
-  http: 127.0.0.1:8740   # behind a TLS proxy on the same host
-  usbip: 127.0.0.1:8741
+  http: ":8740"    # inside the container, behind a TLS proxy
+  usbip: ":8741"
 state_dir: /var/lib/azima
 nebartva:
   authority_url: https://nebartva.example.com
