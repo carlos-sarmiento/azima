@@ -15,7 +15,7 @@ if [ -f /work/kernel/vmlinux-azima ]; then
 else
   KVER=$(ls /lib/modules | head -1)
   KERNEL=/boot/vmlinuz-$KVER
-  for line in $(modprobe -a -S $KVER --show-depends configfs dummy_hcd libcomposite usb_f_acm usbip-host vhci-hcd cdc_acm | awk '/^insmod/{print $2}'); do
+  for line in $(modprobe -a -S $KVER --show-depends configfs dummy_hcd libcomposite usb_f_acm usb_f_mass_storage usbip-host vhci-hcd cdc_acm usb-storage sd_mod | awk '/^insmod/{print $2}'); do
     n=$(basename $line .xz); n=${n%.zst}
     if [ ! -f $R/mods/$n ]; then
       case $line in *.xz) xz -dc $line > $R/mods/$n;; *.zst) zstd -dc $line > $R/mods/$n;; *) cp $line $R/mods/$n;; esac

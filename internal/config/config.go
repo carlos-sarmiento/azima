@@ -120,9 +120,11 @@ type Guest struct {
 	// TTYGroup owns attached tty nodes (mode 0660) so the unprivileged
 	// workbench user can open them. Skipped when the group does not exist.
 	TTYGroup string `yaml:"tty_group"`
-	// TTYLinkDir, when set, receives a symlink per attached tty (the
-	// workbench uses /dev) so tools that enumerate /dev/tty* (pyserial,
-	// esptool) find the device and its USB VID/PID.
+	// TTYLinkDir, when set, receives a symlink per attached device node
+	// (ttys, hidraw, usbtmc, disks) and a bus/usb link to the raw USB nodes
+	// (the workbench uses /dev), so tools that look in /dev (pyserial,
+	// esptool, hidapi, libusb) find borrowed devices and their USB VID/PID.
+	// TTYGroup gets read/write access to every one of those nodes.
 	TTYLinkDir string `yaml:"tty_link_dir"`
 }
 

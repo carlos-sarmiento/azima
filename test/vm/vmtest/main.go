@@ -387,6 +387,37 @@ func guestTTY() string {
 	return ""
 }
 
+// guestNodes lists every device node the workbench reports.
+func guestNodes() []string {
+	b, _ := os.ReadFile("/run/azima/status.json")
+	var s struct {
+		Attachments []struct {
+			Nodes []string `json:"nodes"`
+		} `json:"attachments"`
+	}
+	json.Unmarshal(b, &s)
+	var out []string
+	for _, a := range s.Attachments {
+		out = append(out, a.Nodes...)
+	}
+	return out
+}
+
+// sharedNode returns the first reported node with prefix whose target is a
+// device the dialout group may read and write.
+func sharedNode(prefix string) string {
+	for _, n := range guestNodes() {
+		info, err := os.Stat(n)
+		if err != nil || !strings.HasPrefix(n, prefix) {
+			continue
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Gid == 20 && info.Mode().Perm() == 0o660 {
+			return n
+		}
+	}
+	return ""
+}
+
 func guestAttachments() int {
 	b, _ := os.ReadFile("/run/azima/status.json")
 	var s status
@@ -540,6 +571,14 @@ usb:
 		m, _ := filepath.Glob("/run/azima/dev/" + portName + "/tty*")
 		return len(m) == 1
 	}())
+	// Every node of a borrowed device is shared: the disk of its mass-storage
+	// function, and its raw USB node for libusb tools through /dev/bus/usb.
+	check("disk shared with the workbench", waitFor(15*time.Second, func() bool { return sharedNode(linkDir+"/sd") != "" }), guestNodes())
+	check("raw USB node shared under bus/usb", func() bool {
+		n := sharedNode(linkDir + "/bus/usb/")
+		target, err := os.Readlink(linkDir + "/bus/usb")
+		return n != "" && err == nil && target == "/run/vmdev/bus/usb"
+	}(), guestNodes())
 	err := serialWorks("1")
 	check("bytes flow both ways", err == nil, err)
 	who, state = heldBy("carol")

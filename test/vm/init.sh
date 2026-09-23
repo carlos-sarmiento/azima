@@ -14,6 +14,10 @@ echo 0x1d6b > idVendor; echo 0x0104 > idProduct
 mkdir strings/0x409; echo AZIMAE2E > strings/0x409/serialnumber
 echo Azima > strings/0x409/manufacturer; echo "e2e gadget" > strings/0x409/product
 mkdir configs/c.1 functions/acm.usb0; ln -s functions/acm.usb0 configs/c.1/
+# A mass-storage function too, so the workbench also gets a disk.
+dd if=/dev/zero of=/tmp/msc.img bs=1M count=8 2>/dev/null
+mkdir functions/mass_storage.usb0; echo /tmp/msc.img > functions/mass_storage.usb0/lun.0/file
+ln -s functions/mass_storage.usb0 configs/c.1/
 echo dummy_udc.0 > UDC; cd /
 sleep 1
 /vmtest

@@ -29,8 +29,23 @@ can talk about them the same way:
 product, serial), and who holds it. Find the device you want there, then
 borrow its port.
 
-Devices running at USB 3 speed in a blue port are not lendable yet; boards and
-serial adapters are USB 2 and work in any port.
+## What works
+
+A borrowed device shows up in your workbench the way it would on a Linux
+machine with the device plugged in directly:
+
+| Device                                             | In the workbench                                      |
+| -------------------------------------------------- | ----------------------------------------------------- |
+| Dev boards, USB serial adapters                    | `/dev/ttyACM*`, `/dev/ttyUSB*`                        |
+| Debug probes, DFU and BOOTSEL bootloaders (libusb) | `/dev/bus/usb`: openocd, probe-rs, picotool, dfu-util |
+| HID devices (CMSIS-DAP v1, MCP2221, programmers)   | `/dev/hidraw*`                                        |
+| Flash drives, SD readers, UF2 bootloader drives    | `/dev/sd*`; mount with `sudo mount` (FAT, exFAT)      |
+| USB network devices, LTE modems                    | network interfaces (`ip link`)                        |
+| Lab instruments (USBTMC)                           | `/dev/usbtmc*`                                        |
+| USB-CAN adapters (candleLight, PCAN)               | `can*` interfaces                                     |
+
+Your user can open every device node of a device it borrowed without `sudo`.
+USB audio, webcams, and printers are not supported.
 
 ## Your workbench
 
@@ -85,10 +100,11 @@ the grant lasts. Ask for the shortest grant that covers the work.
 1. `list_ports` and find the device; note its port. `held_by` names the agent
    holding a port; you cannot take it until that agent releases it.
 2. Request a `usb.port` grant for that port, then `attach_port`.
-3. `workbench status` shows each device on the port and its tty within a few
-   seconds, for example `/dev/ttyACM0`. Use that `/dev` path: serial tools
-   (pyserial, esptool) find it there with its USB VID/PID. The per-port links
-   `/run/azima/dev/<port>/<tty>` also work.
+3. `workbench status` shows each device on the port and its device nodes
+   within a few seconds, for example `/dev/ttyACM0` or `/dev/sda`. Use those
+   `/dev` paths: tools find them there with their USB VID/PID, just as with a
+   locally plugged device. The per-port links `/run/azima/dev/<port>/` also
+   work.
 4. Work with it, for example:
    - `workbench esptool --port /dev/ttyACM0 chip-id`
    - `workbench push firmware.bin work/` then
@@ -99,24 +115,9 @@ the grant lasts. Ask for the shortest grant that covers the work.
    expires. Release the grant with Nebartva `release_grant` only after
    releasing the port.
 
-### Devices come and go
-
-A USB device disconnects and reappears whenever it resets: after flashing,
-when it enters or leaves a bootloader, when its firmware crashes or reboots,
-or when it is power-cycled. It may come back as a different device (another
-USB ID and product name) with a different tty. Azima reattaches whatever
-appears on your port, so you never need a new grant for this, but:
-
-- A program that had the tty open loses it at that moment and usually fails
-  with an I/O error or "device not found". That is expected, not a broken
-  device. Many tools reset the device themselves, so a failure right after
-  such a reset is normally this.
-- The device takes a moment to return: typically 1 to 5 seconds, sometimes
-  longer when a program had its tty open. Wait until `workbench status` shows
-  a tty on the port again, then retry the command once.
-- Never cache a tty name across a reset. Read it from `workbench status` each
-  time, or use `/run/azima/dev/<port>/`, which always holds the port's
-  current ttys.
+Boards that reset or re-enumerate are reattached automatically, including
+under a new USB identity; check `workbench status` again because the device
+node names may change.
 
 ## Troubleshooting
 
@@ -128,9 +129,5 @@ appears on your port, so you never need a new grant for this, but:
   Nebartva; the port reconnects once it can.
 - **Disconnected unexpectedly:** your grant was revoked or expired. Request a
   new grant and attach again.
-- **Command failed with an I/O error or the tty vanished:** the device reset
-  and is re-enumerating (see "Devices come and go"). Wait for its tty in
-  `workbench status`, then retry.
-- **No tty in `workbench status`:** wait up to 15 seconds after `attach_port`
-  or a reset; some devices have no serial interface at all. If a serial
-  device still shows none, `release_port` and attach again.
+- **No device nodes in `workbench status`:** wait a few seconds after
+  `attach_port`; if it stays empty, `release_port` and attach again.

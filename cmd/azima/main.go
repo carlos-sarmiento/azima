@@ -280,6 +280,7 @@ func runStatus(args []string) error {
 			DeviceID string   `json:"device_id"`
 			State    string   `json:"state"`
 			TTYs     []string `json:"ttys"`
+			Nodes    []string `json:"nodes"`
 		} `json:"attachments"`
 	}
 	if err := json.Unmarshal(b, &s); err != nil {
@@ -289,9 +290,9 @@ func runStatus(args []string) error {
 		fmt.Println("No ports attached. Use the Azima MCP tools list_ports and attach_port.")
 		return nil
 	}
-	fmt.Printf("%-12s %-10s %-32s %s\n", "PORT", "STATE", "DEVICE", "TTY")
+	fmt.Printf("%-12s %-10s %-32s %s\n", "PORT", "STATE", "DEVICE", "DEVICE NODES")
 	for _, a := range s.Attachments {
-		tty := strings.Join(a.TTYs, " ")
+		tty := strings.Join(a.Nodes, " ")
 		if tty == "" {
 			tty = "-"
 		}

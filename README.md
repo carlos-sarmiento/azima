@@ -23,8 +23,10 @@ One static binary has two modes:
   bridge network, so hot-plug detection works unchanged.
 - `azima guest` runs inside each workbench. It follows the host's view of
   that workbench's claimed ports and keeps every device on them attached
-  through `vhci_hcd`, linking each tty into `/dev` so serial tools find it
-  with its USB VID/PID.
+  through `vhci_hcd`. It links each device node (ttys, hidraw, usbtmc,
+  disks) and `/dev/bus/usb` into the workbench's `/dev` and gives the agent's
+  group access to them, so serial, HID, storage, and libusb tools work as
+  with a locally plugged device.
 
 ## How a device reaches a workbench
 
@@ -156,7 +158,9 @@ new version to `main` publishes a release with the binary archives,
 the Kata guest kernel archive (`azima-kata-kernel_<version>_amd64.tar.gz`,
 built from `kernel/`), and `SHA256SUMS`.
 
-Kata's own guest kernels have no USB support. `kernel/` pins Kata's shipped
+Kata's own guest kernels have no USB support. Azima's adds USB/IP plus the
+drivers for what workbenches borrow: USB serial, storage (FAT, exFAT), HID,
+USB networking and LTE modems, USBTMC, and USB-CAN. `kernel/` pins Kata's shipped
 config for one Kata release (`kata-<kata>-config-<kernel>`) and adds
 `kernel/usbip.conf`; the build fails if any requested option is dropped. The
 kernel archive's `kata-version` file names that Kata release, and a

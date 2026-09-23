@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,7 +57,8 @@ type session struct {
 	started               time.Time
 	vhciPort              int
 	localBusID            string
-	ttys                  []string
+	// nodes are the device nodes (relative to DevDir) shared for this device.
+	nodes []string
 }
 
 type retry struct {
@@ -102,6 +104,7 @@ func (g *Guest) Run(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Join(g.cfg.RunDir, "dev"), 0o755); err != nil {
 		return err
 	}
+	g.linkBus()
 	go g.follow(ctx)
 	for {
 		g.reconcile(ctx)
@@ -279,7 +282,7 @@ func (g *Guest) runSession(ctx context.Context, s *session) error {
 	g.mu.Lock()
 	s.vhciPort = port
 	g.mu.Unlock()
-	go g.discoverTTYs(ctx, s)
+	go g.watchNodes(ctx, s)
 
 	errc := make(chan error, 2)
 	go func() { _, err := io.Copy(local, conn); errc <- err }()
@@ -305,21 +308,29 @@ func (g *Guest) detach(port int, devID uint32) {
 	}
 }
 
-// discoverTTYs waits for the kernel to enumerate the device's tty nodes.
-//
-// It keeps looking for as long as the session lives: enumeration can wait
-// several seconds behind a previous device's teardown (the kernel's 5 s USB
-// control timeout), and a device with no tty is only polled cheaply.
-func (g *Guest) discoverTTYs(ctx context.Context, s *session) {
+// watchNodes shares the device's nodes (ttys, hidraw, usbtmc, disks and
+// their partitions, the raw USB node) as the kernel creates them, for as
+// long as the session lives: drivers bind over several seconds (partitions
+// after the disk), and enumeration can wait behind a previous device's
+// teardown.
+func (g *Guest) watchNodes(ctx context.Context, s *session) {
+	var shared []string
 	for start := time.Now(); ctx.Err() == nil; {
 		p, err := g.vhci.Port(s.vhciPort)
 		if err == nil && p.LocalBusID != "" {
-			if ttys := g.vhci.TTYs(p.LocalBusID); len(ttys) > 0 && g.shareTTYs(ttys) {
+			var present []string
+			for _, n := range g.vhci.Nodes(p.LocalBusID) {
+				if _, err := os.Stat(filepath.Join(g.cfg.DevDir, n)); err == nil {
+					present = append(present, n)
+				}
+			}
+			if !slices.Equal(present, shared) {
+				g.shareNodes(present)
+				shared = present
 				g.mu.Lock()
-				s.localBusID, s.ttys = p.LocalBusID, ttys
+				s.localBusID, s.nodes = p.LocalBusID, present
 				g.mu.Unlock()
 				g.poke()
-				return
 			}
 		}
 		delay := 100 * time.Millisecond
@@ -333,28 +344,24 @@ func (g *Guest) discoverTTYs(ctx context.Context, s *session) {
 	}
 }
 
-// shareTTYs gives the tty group read/write access to each node once the
-// kernel has created it. It reports false while a node is still missing.
-func (g *Guest) shareTTYs(ttys []string) bool {
-	gid := -1
-	if group, err := user.LookupGroup(g.cfg.TTYGroup); err == nil {
-		gid, _ = strconv.Atoi(group.Gid)
+// shareNodes gives the device group (TTYGroup) read/write access to each
+// node, so the unprivileged workbench user can open what it borrowed. Nodes
+// of devices it did not borrow keep their root-only defaults.
+func (g *Guest) shareNodes(nodes []string) {
+	group, err := user.LookupGroup(g.cfg.TTYGroup)
+	if err != nil {
+		return
 	}
-	for _, t := range ttys {
-		node := filepath.Join(g.cfg.DevDir, t)
-		if _, err := os.Stat(node); err != nil {
-			return false
+	gid, _ := strconv.Atoi(group.Gid)
+	for _, n := range nodes {
+		node := filepath.Join(g.cfg.DevDir, n)
+		if err := os.Chown(node, 0, gid); err != nil {
+			g.log.Warn("device group", "node", node, "error", err)
 		}
-		if gid >= 0 {
-			if err := os.Chown(node, 0, gid); err != nil {
-				g.log.Warn("tty group", "node", node, "error", err)
-			}
-			if err := os.Chmod(node, 0o660); err != nil {
-				g.log.Warn("tty mode", "node", node, "error", err)
-			}
+		if err := os.Chmod(node, 0o660); err != nil {
+			g.log.Warn("device mode", "node", node, "error", err)
 		}
 	}
-	return true
 }
 
 type statusEntry struct {
@@ -363,6 +370,8 @@ type statusEntry struct {
 	State    string   `json:"state"`
 	VHCIPort *int     `json:"vhci_port,omitempty"`
 	TTYs     []string `json:"ttys,omitempty"`
+	// Nodes are every device node the device has, ttys included.
+	Nodes []string `json:"nodes,omitempty"`
 }
 
 // writeStatus publishes status.json, /run/azima/dev/<port>/<tty> links, and
@@ -371,16 +380,21 @@ func (g *Guest) writeStatus() {
 	g.mu.Lock()
 	entries := []statusEntry{}
 	links := map[string][]string{}
-	var ttys []string
+	var linked []string
 	for id, a := range g.desired {
 		e := statusEntry{Port: a.Port, DeviceID: a.DeviceID, State: a.State}
 		if s, ok := g.sessions[id]; ok && s.vhciPort >= 0 {
 			port := s.vhciPort
 			e.VHCIPort = &port
-			for _, t := range s.ttys {
-				e.TTYs = append(e.TTYs, g.ttyPath(t))
-				links[a.Port] = append(links[a.Port], t)
-				ttys = append(ttys, t)
+			for _, n := range s.nodes {
+				e.Nodes = append(e.Nodes, g.nodePath(n))
+				if strings.HasPrefix(n, "tty") {
+					e.TTYs = append(e.TTYs, g.nodePath(n))
+				}
+				if !strings.Contains(n, "/") {
+					links[a.Port] = append(links[a.Port], n)
+					linked = append(linked, n)
+				}
 			}
 		}
 		entries = append(entries, e)
@@ -397,7 +411,7 @@ func (g *Guest) writeStatus() {
 		return
 	}
 	g.lastStatus = string(b)
-	g.linkTTYs(ttys)
+	g.linkNodes(linked)
 	tmp := filepath.Join(g.cfg.RunDir, ".status.json.tmp")
 	if os.WriteFile(tmp, append(b, '\n'), 0o644) == nil {
 		os.Rename(tmp, filepath.Join(g.cfg.RunDir, "status.json"))
@@ -409,11 +423,11 @@ func (g *Guest) writeStatus() {
 			os.RemoveAll(filepath.Join(devDir, e.Name()))
 		}
 	}
-	for port, ttys := range links {
+	for port, nodes := range links {
 		dir := filepath.Join(devDir, port)
 		os.MkdirAll(dir, 0o755)
 		want := map[string]bool{}
-		for _, t := range ttys {
+		for _, t := range nodes {
 			want[t] = true
 			link := filepath.Join(dir, t)
 			node := filepath.Join(g.cfg.DevDir, t)
@@ -431,24 +445,46 @@ func (g *Guest) writeStatus() {
 	}
 }
 
-// ttyPath is the path agents should open: the TTYLinkDir link when enabled.
-func (g *Guest) ttyPath(tty string) string {
+// nodePath is the path agents should open: under TTYLinkDir when enabled
+// (bus/usb resolves there through the directory link).
+func (g *Guest) nodePath(node string) string {
 	if g.cfg.TTYLinkDir != "" && g.cfg.TTYLinkDir != g.cfg.DevDir {
-		return filepath.Join(g.cfg.TTYLinkDir, tty)
+		return filepath.Join(g.cfg.TTYLinkDir, node)
 	}
-	return filepath.Join(g.cfg.DevDir, tty)
+	return filepath.Join(g.cfg.DevDir, node)
 }
 
-// linkTTYs keeps a TTYLinkDir symlink for each attached tty so tools that
-// enumerate /dev/tty* (pyserial, esptool) find it and its USB VID/PID. Only
-// links pointing into DevDir are ever replaced or removed.
-func (g *Guest) linkTTYs(ttys []string) {
+// linkBus links TTYLinkDir/bus/usb to the kernel's USB device nodes so
+// libusb tools (openocd, probe-rs, picotool, dfu-util) find borrowed devices.
+func (g *Guest) linkBus() {
+	dir := g.cfg.TTYLinkDir
+	if dir == "" || dir == g.cfg.DevDir {
+		return
+	}
+	link, target := filepath.Join(dir, "bus", "usb"), filepath.Join(g.cfg.DevDir, "bus", "usb")
+	if current, err := os.Readlink(link); err == nil && current == target {
+		return
+	}
+	if _, err := os.Lstat(link); err == nil {
+		g.log.Warn("usb bus link: path is taken", "link", link)
+		return
+	}
+	os.MkdirAll(filepath.Dir(link), 0o755)
+	if err := os.Symlink(target, link); err != nil {
+		g.log.Warn("usb bus link", "link", link, "error", err)
+	}
+}
+
+// linkNodes keeps a TTYLinkDir symlink for each attached device node so tools
+// that enumerate /dev (pyserial, esptool, hidapi) find it and its USB
+// VID/PID. Only links pointing into DevDir are ever replaced or removed.
+func (g *Guest) linkNodes(nodes []string) {
 	dir := g.cfg.TTYLinkDir
 	if dir == "" || dir == g.cfg.DevDir {
 		return
 	}
 	want := map[string]bool{}
-	for _, t := range ttys {
+	for _, t := range nodes {
 		want[t] = true
 		link, node := filepath.Join(dir, t), filepath.Join(g.cfg.DevDir, t)
 		target, err := os.Readlink(link)
@@ -459,10 +495,10 @@ func (g *Guest) linkTTYs(ttys []string) {
 			fallthrough
 		case errors.Is(err, os.ErrNotExist):
 			if err := os.Symlink(node, link); err != nil {
-				g.log.Warn("tty link", "link", link, "error", err)
+				g.log.Warn("device link", "link", link, "error", err)
 			}
 		default:
-			g.log.Warn("tty link: path is taken", "link", link)
+			g.log.Warn("device link: path is taken", "link", link)
 		}
 	}
 	entries, _ := os.ReadDir(dir)

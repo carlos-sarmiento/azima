@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -153,23 +154,36 @@ func (c Controller) Detach(port int) error {
 	return os.WriteFile(filepath.Join(c.dir(), "detach"), []byte(strconv.Itoa(port)), 0)
 }
 
-// TTYs lists tty device names ("ttyACM0", "ttyUSB0") created for a device
-// attached on the vhci bus as localBusID (the status file's local_busid).
-func (c Controller) TTYs(localBusID string) []string {
+// Nodes lists the device nodes, relative to /dev, the kernel created for a
+// device attached on the vhci bus as localBusID: its raw USB node
+// ("bus/usb/001/002") and every node below it, such as ttyACM0, hidraw0,
+// usbtmc0, sda, and sda1. Nodes appear as drivers bind, so callers poll.
+func (c Controller) Nodes(localBusID string) []string {
 	if !usbip.ValidBusID(localBusID) {
 		return nil
 	}
-	var out []string
-	matches, _ := filepath.Glob(filepath.Join(c.Root, "sys/bus/usb/devices", localBusID+":*", "tty*"))
-	for _, m := range matches {
-		if filepath.Base(m) == "tty" { // cdc-acm: <intf>/tty/ttyACM0
-			inner, _ := filepath.Glob(filepath.Join(m, "tty*"))
-			for _, i := range inner {
-				out = append(out, filepath.Base(i))
-			}
-			continue
-		}
-		out = append(out, filepath.Base(m)) // usb-serial: <intf>/ttyUSB0
+	root, err := filepath.EvalSymlinks(filepath.Join(c.Root, "sys/bus/usb/devices", localBusID))
+	if err != nil {
+		return nil
 	}
+	var out []string
+	// WalkDir does not follow symlinks, so subsystem, driver, and port links
+	// never lead it out of the device's own subtree.
+	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.Name() != "uevent" || d.IsDir() {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if name, ok := strings.CutPrefix(line, "DEVNAME="); ok && name != "" && !strings.Contains(name, "..") {
+				out = append(out, name)
+			}
+		}
+		return nil
+	})
+	sort.Strings(out)
 	return out
 }

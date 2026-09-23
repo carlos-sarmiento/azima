@@ -3,6 +3,7 @@ package vhci
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/carlos-sarmiento/azima/internal/usbip"
@@ -42,10 +43,33 @@ func TestPortsAndAttach(t *testing.T) {
 	if ports[0].LocalBusID != "2-1" || ports[1].LocalBusID != "" {
 		t.Fatalf("local bus IDs %+v", ports)
 	}
-	os.MkdirAll(filepath.Join(root, "sys/bus/usb/devices/2-1:1.0/tty/ttyACM0"), 0o755)
-	os.MkdirAll(filepath.Join(root, "sys/bus/usb/devices/2-1:1.2/ttyUSB0"), 0o755)
-	if ttys := c.TTYs("2-1"); len(ttys) != 2 || ttys[0] != "ttyACM0" || ttys[1] != "ttyUSB0" {
-		t.Fatalf("ttys %v", ttys)
+	// sysfs: the bus link points into the device tree; nodes are uevents.
+	dev := filepath.Join(dir, "usb1/2-1")
+	for path, devname := range map[string]string{
+		"":                                     "bus/usb/002/003",
+		"2-1:1.0/tty/ttyACM0":                  "ttyACM0",
+		"2-1:1.2/ttyUSB0":                      "ttyUSB0",
+		"2-1:1.3/0003:1:2.0001/hidraw/hidraw0": "hidraw0",
+		"2-1:1.4/host0/target0:0:0/0:0:0:0/block/sda":      "sda",
+		"2-1:1.4/host0/target0:0:0/0:0:0:0/block/sda/sda1": "sda1",
+		"2-1:1.5/net/usb0": "",
+	} {
+		os.MkdirAll(filepath.Join(dev, path), 0o755)
+		uevent := "DEVTYPE=x\n"
+		if devname != "" {
+			uevent += "DEVNAME=" + devname + "\n"
+		}
+		os.WriteFile(filepath.Join(dev, path, "uevent"), []byte(uevent), 0o644)
+	}
+	os.MkdirAll(filepath.Join(root, "sys/bus/usb/devices"), 0o755)
+	os.Symlink(dev, filepath.Join(root, "sys/bus/usb/devices/2-1"))
+	os.Symlink(dir, filepath.Join(dev, "2-1:1.0", "port")) // a loop WalkDir must not follow
+	want := []string{"bus/usb/002/003", "hidraw0", "sda", "sda1", "ttyACM0", "ttyUSB0"}
+	if got := c.Nodes("2-1"); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("nodes %v", got)
+	}
+	if got := c.Nodes("../etc"); got != nil {
+		t.Fatalf("invalid bus ID: %v", got)
 	}
 }
 
