@@ -86,8 +86,24 @@ Deployment mounts:
 | `/home/agent`          | persistent agent home                                    |
 | `/etc/resolv.conf`     | a real resolver (Docker's 127.0.0.11 fails inside Kata)  |
 
+The agent has passwordless `sudo` inside the VM, so it can read everything in
+the workbench, including its SSH host key, its Kalip token, and the workbench
+token. Both tokens are scoped to that workbench: the Kalip token reads only its
+own guest config, and the workbench token can only follow and import devices
+its own agent has already claimed under a Nebartva grant. Never place a broader
+credential in a workbench.
+
 Environment: `KALIP_INIT_URL` and `KALIP_INIT_TOKEN_FILE`, and optionally
 `AGENT_UID` to map the `agent` user (and its group) to a host service uid.
+
+## Agent client
+
+Release archives provide `azima` and a `workbench` link: from an agent's own
+container, `workbench <command>` runs a command in its workbench,
+`workbench push`/`pull` copy files, and `workbench status` lists attached
+devices. It reads `/run/secrets/workbench-ssh-config` (override with
+`AZIMA_WORKBENCH_SSH_CONFIG`) and always uses the real `/usr/bin/ssh`, so
+ssh wrapper shims are bypassed.
 
 ## Development
 

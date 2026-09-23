@@ -3,6 +3,7 @@
 //	azima host   --config FILE | --config-url URL --config-token-file FILE
 //	azima guest  --config FILE | --config-url URL --config-token-file FILE
 //	azima status [--run-dir DIR]
+//	azima workbench [command...]   (also installed as `workbench`)
 //	azima version
 package main
 
@@ -34,8 +35,16 @@ import (
 var version = "dev"
 
 func main() {
+	// Installed as a `workbench` link, the binary is the agent's workbench client.
+	if filepath.Base(os.Args[0]) == "workbench" {
+		if err := runWorkbench(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: azima host|guest|status|version [flags]")
+		fmt.Fprintln(os.Stderr, "usage: azima host|guest|status|workbench|version [flags]")
 		os.Exit(2)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -49,6 +58,8 @@ func main() {
 		err = runGuest(ctx, os.Args[2:], log)
 	case "status":
 		err = runStatus(os.Args[2:])
+	case "workbench":
+		err = runWorkbench(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:

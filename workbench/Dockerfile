@@ -28,6 +28,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install esptool \
     && PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install platformio \
     && curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+# Go (latest release) and Rust (rustup, stable). Toolchains are shared under
+# /opt and writable by any user inside the VM so the agent can add Rust
+# targets or components (for example for embedded boards); per-user caches,
+# `cargo install`, and `go install` land in the persistent home.
+ENV RUSTUP_HOME=/opt/rustup \
+    PATH=/usr/local/go/bin:/opt/cargo/bin:$PATH
+RUN version=$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -1) \
+    && curl -fsSL "https://go.dev/dl/${version}.linux-$(dpkg --print-architecture).tar.gz" | tar -xz -C /usr/local \
+    && curl -fsSL https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path --profile default --default-toolchain stable \
+    && chmod -R a+rwX /opt/rustup /opt/cargo \
+    && printf '%s\n' 'export RUSTUP_HOME=/opt/rustup' 'export PATH=/usr/local/go/bin:/opt/cargo/bin:$HOME/.cargo/bin:$HOME/go/bin:$PATH' > /etc/profile.d/toolchains.sh
 RUN useradd --create-home --uid 1000 --user-group --groups dialout,sudo --shell /bin/bash agent \
     && echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent \
     && chmod u=r,g=r,o= /etc/sudoers.d/agent \

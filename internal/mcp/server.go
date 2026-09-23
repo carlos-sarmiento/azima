@@ -278,7 +278,7 @@ func skillsList() map[string]any {
 		"resultType": "complete",
 		"skills": []map[string]any{{
 			"uri":         skillURI,
-			"frontmatter": map[string]any{"name": "azima", "description": "Borrow physical USB devices from the Azima host into your workbench, with Nebartva grants."},
+			"frontmatter": map[string]any{"name": "azima", "description": "Borrow physical USB devices (boards, serial adapters, probes) from the Azima host into your workbench, and use your workbench to build, flash, and talk to them."},
 			"resources":   []map[string]any{{"uri": skillURI, "digest": fmt.Sprintf("sha256:%x", digest), "size": len(skill)}},
 		}},
 	}

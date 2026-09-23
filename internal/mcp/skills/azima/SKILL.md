@@ -1,16 +1,48 @@
 ---
-description: Borrow physical USB devices from the Azima host into your workbench, with Nebartva grants.
+description: Borrow physical USB devices (boards, serial adapters, probes) from the Azima host into your workbench, and use your workbench to build, flash, and talk to them.
 name: azima
 ---
 
 # Azima
 
-Azima lends physical USB devices (microcontroller boards, serial adapters,
-debug probes) that are plugged into the Azima host. A device you attach
-appears inside your own workbench, a sandboxed Linux machine you reach with
-`/usr/bin/ssh -F /run/secrets/workbench-ssh-config workbench`. Use
-`/usr/bin/ssh` directly; ssh wrapper shims do not handle workbenches. You cannot
-choose another agent's workbench.
+Azima lends physical USB devices that are plugged into the Azima host:
+microcontroller boards, USB serial adapters, debug probes. A device you attach
+appears inside **your workbench**, a sandboxed Linux machine that only you can
+reach. You never pick a workbench; Azima always uses yours.
+
+## Your workbench
+
+Use the `workbench` command from your own environment. It handles the
+connection; never call `ssh` for it yourself.
+
+| Command                           | What it does                                  |
+| --------------------------------- | --------------------------------------------- |
+| `workbench <command> [args...]`   | Run a command in the workbench                |
+| `workbench`                       | Open an interactive shell                     |
+| `workbench status`                | Show attached devices and their tty paths     |
+| `workbench push <local>... <dir>` | Copy files or directories into the workbench  |
+| `workbench pull <remote> <local>` | Copy a file or directory back out             |
+| `workbench -- <command>`          | Run a command named `status`, `push`, `pull`  |
+
+Arguments are passed through safely, so
+`workbench sh -c 'cd fw && pio run'` works as written. Remote paths are
+relative to the workbench home, `/home/agent`.
+
+The workbench user is `agent`, with passwordless `sudo` inside the workbench
+only. It has Go, Rust (rustup), Python, esptool, PlatformIO, arduino-cli,
+picocom, git, and a C toolchain.
+
+### Installing more tools
+
+Your workbench home persists across restarts and image updates, so
+user-level installs stay: `pipx install`, `pip install --user`,
+`cargo install`, `go install`, `npm` with a user prefix, `rustup target add`,
+PlatformIO platforms, and Arduino cores.
+
+For system packages run `sudo apt-get update && sudo apt-get install <pkg>`,
+then add the package name to `~/.workbench/apt-packages` (one per line). Those
+are reinstalled automatically whenever the workbench is recreated; anything
+installed with apt but not listed there is lost on recreation.
 
 ## Grants
 
@@ -25,32 +57,37 @@ with the type and payload from that message, then wait for approval.
 
 Ask for the shortest `usb.device` grant that covers the work.
 
-## Workflow
+## Using a device
 
 1. `list_devices` shows every lendable device. `held_by` names the agent
    holding a device; you cannot take it until that agent releases it.
 2. Request a `usb.device` grant for the `device_id`, then `attach_device`.
-3. In the workbench, run `azima status` to see the device's tty, for example
-   `/run/azima/devtmpfs/ttyACM0`. Stable links live in
-   `/run/azima/dev/<device_id>/`. Boards that re-enumerate (for example when
-   entering a bootloader) are reattached automatically; the tty name may
-   change, the link directory does not.
-4. `release_device` when you are done with the device so other agents can
-   use it. Releasing does not release your grant: you can `attach_device`
-   again until it expires. Release the grant itself with Nebartva
-   `release_grant` only after releasing the device.
+3. `workbench status` shows the device's tty within a few seconds, for
+   example `/run/azima/devtmpfs/ttyACM0`. The stable path
+   `/run/azima/dev/<device_id>/<tty>` also works and survives renumbering.
+4. Work with it, for example:
+   - `workbench esptool --port /run/azima/devtmpfs/ttyACM0 chip-id`
+   - `workbench push firmware.bin work/` then
+     `workbench esptool --port /run/azima/devtmpfs/ttyACM0 write-flash 0x0 work/firmware.bin`
+   - `workbench sh -c 'cd work/project && pio run -t upload'`
+5. `release_device` when you are done so other agents can use the device.
+   Releasing does not release your grant: you can `attach_device` again until
+   it expires. Release the grant with Nebartva `release_grant` only after
+   releasing the device.
 
-## Tools in the workbench
+Boards that re-enumerate (for example when entering a bootloader) are
+reattached automatically; check `workbench status` again because the tty name
+may change.
 
-You log in as `agent`, which has passwordless `sudo` inside the workbench. The
-workbench ships esptool, PlatformIO, arduino-cli, picocom, git, and Python.
-Your home directory persists, so user-level installs (`pipx`, `pip --user`,
-`npm`, `cargo`, `go install`, PlatformIO platforms, Arduino cores) survive
-restarts and image updates. For system packages, run
-`sudo apt-get update && sudo apt-get install <package>` and add the package
-name to `~/.workbench/apt-packages` (one per line) so it is reinstalled when
-the workbench is recreated.
+## Troubleshooting
 
-If the grant is revoked or expires, Azima disconnects the device. If the
-device shows `suspended`, Azima cannot currently confirm your grant with
-Nebartva; it reconnects on its own once it can.
+- **`held_by` another agent:** ask that agent to release it, or pick another
+  device.
+- **State `absent`:** the device is unplugged or re-enumerating; it returns on
+  its own when it reappears.
+- **State `suspended`:** Azima cannot currently confirm your grant with
+  Nebartva; the device reconnects once it can.
+- **Disconnected unexpectedly:** your grant was revoked or expired. Request a
+  new grant and attach again.
+- **No tty in `workbench status`:** wait a few seconds after `attach_device`;
+  if it stays empty, `release_device` and attach again.
