@@ -436,7 +436,7 @@ nebartva:
 workbenches:
   - {agent_id: alice, token_sha256: %s}
 `, dir, serviceToken, validationToken, hex.EncodeToString(sum[:]))
-	guestCfg := fmt.Sprintf("api_url: https://azima.test:8443\nusbip_address: azima-usbip.test:8444\ntoken: %s\nca_file: %s/ca.pem\n", workbenchToken, dir)
+	guestCfg := fmt.Sprintf("api_url: https://azima.test:8443\nusbip_address: azima-usbip.test:8444\ntoken: %s\nca_file: %s/ca.pem\ndev_dir: /run/vmdev\n", workbenchToken, dir)
 	must(os.WriteFile(filepath.Join(dir, "host.yaml"), []byte(hostCfg), 0o600))
 	must(os.WriteFile(filepath.Join(dir, "guest.yaml"), []byte(guestCfg), 0o600))
 	hostCmd = start("host", "host", "--config", filepath.Join(dir, "host.yaml"))
@@ -470,6 +470,11 @@ workbenches:
 	code, res, body := tool("alice", "attach_device", dev)
 	check("attach with grant", code == 200 && res != nil, code, body)
 	check("workbench gets a tty", waitFor(15*time.Second, func() bool { return guestTTY() != "" }), guestTTY())
+	check("tty shared with dialout", func() bool {
+		info, err := os.Stat(guestTTY())
+		st, ok := info.Sys().(*syscall.Stat_t)
+		return err == nil && ok && st.Gid == 20 && info.Mode().Perm() == 0o660 && strings.HasPrefix(guestTTY(), "/run/vmdev/")
+	}(), guestTTY())
 	check("tty link published", func() bool {
 		m, _ := filepath.Glob("/run/azima/dev/" + deviceID + "/tty*")
 		return len(m) == 1

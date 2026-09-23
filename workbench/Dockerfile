@@ -1,0 +1,42 @@
+# Azima workbench: an agent's sandboxed machine for borrowed USB devices.
+#
+# EXCEPTION to arbitrary-uid images: this image runs as root. It is a whole
+# sandbox machine, not an application — sshd needs root for privilege
+# separation, and the entrypoint mounts a private sysfs and the VM's devtmpfs
+# and writes vhci_hcd attach files. It only runs under the kata-azima runtime,
+# where root is confined to the Kata VM. The agent logs in as the unprivileged
+# `agent` user (passwordless sudo inside the VM, by design).
+
+FROM ghcr.io/carlos-sarmiento/kalip-init:latest AS kalip
+
+FROM golang:alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+COPY VERSION ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(cat VERSION)" -o /out/azima ./cmd/azima
+
+FROM debian:stable-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openssh-server sudo ca-certificates curl git less nano vim-tiny procps \
+        iproute2 iputils-ping unzip xz-utils bzip2 build-essential \
+        python3 python3-venv python3-pip pipx picocom usbutils \
+    && rm -rf /var/lib/apt/lists/*
+# Shared tools live outside the agent's home so image updates refresh them.
+RUN PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install esptool \
+    && PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install platformio \
+    && curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+RUN useradd --create-home --uid 1000 --user-group --groups dialout,sudo --shell /bin/bash agent \
+    && echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent \
+    && chmod u=r,g=r,o= /etc/sudoers.d/agent \
+    && mkdir -p /run/sshd /etc/ssh/sshd_config.d
+COPY workbench/sshd.conf /etc/ssh/sshd_config.d/10-workbench.conf
+COPY workbench/entrypoint.sh /usr/local/sbin/workbench-entrypoint
+COPY --from=kalip /usr/local/bin/kalip-init /usr/local/bin/kalip-init
+COPY --from=build /out/azima /usr/local/bin/azima
+RUN chmod a+rx /usr/local/sbin/workbench-entrypoint /usr/local/bin/azima /usr/local/bin/kalip-init \
+    && chmod -R a+rX /opt/pipx
+EXPOSE 22
+ENTRYPOINT ["/usr/local/sbin/workbench-entrypoint"]

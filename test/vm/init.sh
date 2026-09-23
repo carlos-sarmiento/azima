@@ -4,6 +4,9 @@
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 mkdir -p /tmp /run /etc; ip link set lo up
 echo "127.0.0.1 localhost azima.test azima-usbip.test nebartva.test" > /etc/hosts
+printf 'root:x:0:\ndialout:x:20:\n' > /etc/group
+# Like a Kata workbench: the VM's devtmpfs mounted apart from /dev.
+mkdir -p /run/vmdev && mount -t devtmpfs devtmpfs /run/vmdev
 for m in $(cat /modules.order); do insmod /mods/$m 2>&1 | grep -v 'File exists'; done
 mount -t configfs none /sys/kernel/config
 G=/sys/kernel/config/usb_gadget/g1; mkdir $G; cd $G

@@ -7,8 +7,10 @@ name: azima
 
 Azima lends physical USB devices (microcontroller boards, serial adapters,
 debug probes) that are plugged into the Azima host. A device you attach
-appears inside your own workbench, a sandboxed machine you reach with
-`ssh workbench`. You cannot choose another agent's workbench.
+appears inside your own workbench, a sandboxed Linux machine you reach with
+`/usr/bin/ssh -F /run/secrets/workbench-ssh-config workbench`. Use
+`/usr/bin/ssh` directly; ssh wrapper shims do not handle workbenches. You cannot
+choose another agent's workbench.
 
 ## Grants
 
@@ -28,8 +30,8 @@ Ask for the shortest `usb.device` grant that covers the work.
 1. `list_devices` shows every lendable device. `held_by` names the agent
    holding a device; you cannot take it until that agent releases it.
 2. Request a `usb.device` grant for the `device_id`, then `attach_device`.
-3. `ssh workbench` and run `azima-status` to see the device's tty, for
-   example `/dev/ttyACM0`. Stable links live in
+3. In the workbench, run `azima status` to see the device's tty, for example
+   `/run/azima/devtmpfs/ttyACM0`. Stable links live in
    `/run/azima/dev/<device_id>/`. Boards that re-enumerate (for example when
    entering a bootloader) are reattached automatically; the tty name may
    change, the link directory does not.
@@ -37,6 +39,17 @@ Ask for the shortest `usb.device` grant that covers the work.
    use it. Releasing does not release your grant: you can `attach_device`
    again until it expires. Release the grant itself with Nebartva
    `release_grant` only after releasing the device.
+
+## Tools in the workbench
+
+You log in as `agent`, which has passwordless `sudo` inside the workbench. The
+workbench ships esptool, PlatformIO, arduino-cli, picocom, git, and Python.
+Your home directory persists, so user-level installs (`pipx`, `pip --user`,
+`npm`, `cargo`, `go install`, PlatformIO platforms, Arduino cores) survive
+restarts and image updates. For system packages, run
+`sudo apt-get update && sudo apt-get install <package>` and add the package
+name to `~/.workbench/apt-packages` (one per line) so it is reinstalled when
+the workbench is recreated.
 
 If the grant is revoked or expires, Azima disconnects the device. If the
 device shows `suspended`, Azima cannot currently confirm your grant with

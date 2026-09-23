@@ -241,7 +241,7 @@ func (s *Server) call(d nebartva.Decision, call toolCall) (any, error) {
 		return map[string]any{
 			"device_id":        id,
 			"grant_expires_at": c.GrantExpiresAt.UTC().Format(time.RFC3339),
-			"workbench":        fmt.Sprintf("Your workbench attaches the device within seconds. Run `ssh workbench azima-status` to see its tty (also linked at /run/azima/dev/%s/).", id),
+			"workbench":        fmt.Sprintf("Your workbench attaches the device within seconds. Run `azima status` in your workbench to see its tty (also linked at /run/azima/dev/%s/).", id),
 		}, nil
 	case "release_device":
 		id, _ := deviceArg(call)

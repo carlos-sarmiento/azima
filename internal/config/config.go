@@ -83,6 +83,12 @@ type Guest struct {
 	CAFile string `yaml:"ca_file"`
 	// RunDir receives status.json and per-device tty links.
 	RunDir string `yaml:"run_dir"`
+	// DevDir holds the kernel's device nodes. Kata workbenches mount the VM's
+	// devtmpfs here because the container's /dev only has static nodes.
+	DevDir string `yaml:"dev_dir"`
+	// TTYGroup owns attached tty nodes (mode 0660) so the unprivileged
+	// workbench user can open them. Skipped when the group does not exist.
+	TTYGroup string `yaml:"tty_group"`
 }
 
 func (g *Guest) validate() error {
@@ -95,6 +101,12 @@ func (g *Guest) validate() error {
 	}
 	if g.RunDir == "" {
 		g.RunDir = "/run/azima"
+	}
+	if g.DevDir == "" {
+		g.DevDir = "/dev"
+	}
+	if g.TTYGroup == "" {
+		g.TTYGroup = "dialout"
 	}
 	return nil
 }

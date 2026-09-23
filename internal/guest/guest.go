@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -304,7 +305,7 @@ func (g *Guest) discoverTTYs(ctx context.Context, s *session) {
 	for i := 0; i < 50 && ctx.Err() == nil; i++ {
 		p, err := g.vhci.Port(s.port)
 		if err == nil && p.LocalBusID != "" {
-			if ttys := g.vhci.TTYs(p.LocalBusID); len(ttys) > 0 {
+			if ttys := g.vhci.TTYs(p.LocalBusID); len(ttys) > 0 && g.shareTTYs(ttys) {
 				g.mu.Lock()
 				s.localBusID, s.ttys = p.LocalBusID, ttys
 				g.mu.Unlock()
@@ -314,6 +315,30 @@ func (g *Guest) discoverTTYs(ctx context.Context, s *session) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// shareTTYs gives the tty group read/write access to each node once the
+// kernel has created it. It reports false while a node is still missing.
+func (g *Guest) shareTTYs(ttys []string) bool {
+	gid := -1
+	if group, err := user.LookupGroup(g.cfg.TTYGroup); err == nil {
+		gid, _ = strconv.Atoi(group.Gid)
+	}
+	for _, t := range ttys {
+		node := filepath.Join(g.cfg.DevDir, t)
+		if _, err := os.Stat(node); err != nil {
+			return false
+		}
+		if gid >= 0 {
+			if err := os.Chown(node, 0, gid); err != nil {
+				g.log.Warn("tty group", "node", node, "error", err)
+			}
+			if err := os.Chmod(node, 0o660); err != nil {
+				g.log.Warn("tty mode", "node", node, "error", err)
+			}
+		}
+	}
+	return true
 }
 
 type statusEntry struct {
@@ -335,7 +360,7 @@ func (g *Guest) writeStatus() {
 			port := s.port
 			e.VHCIPort = &port
 			for _, t := range s.ttys {
-				e.TTYs = append(e.TTYs, "/dev/"+t)
+				e.TTYs = append(e.TTYs, filepath.Join(g.cfg.DevDir, t))
 				links[id] = append(links[id], t)
 			}
 		}
@@ -366,9 +391,10 @@ func (g *Guest) writeStatus() {
 		for _, t := range ttys {
 			want[t] = true
 			link := filepath.Join(dir, t)
-			if target, err := os.Readlink(link); err != nil || target != "/dev/"+t {
+			node := filepath.Join(g.cfg.DevDir, t)
+			if target, err := os.Readlink(link); err != nil || target != node {
 				os.Remove(link)
-				os.Symlink("/dev/"+t, link)
+				os.Symlink(node, link)
 			}
 		}
 		old, _ := os.ReadDir(dir)

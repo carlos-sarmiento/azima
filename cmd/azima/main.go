@@ -180,10 +180,14 @@ func watchInventory(ctx context.Context, inv *hostusb.Cache, m *claims.Manager, 
 func runGuest(ctx context.Context, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("guest", flag.ExitOnError)
 	src, root := sourceFlags(fs)
+	devDir := fs.String("dev-dir", "", "device node directory; overrides dev_dir (the workbench image mounts devtmpfs here)")
 	fs.Parse(args)
 	cfg, err := config.LoadGuest(ctx, *src)
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
+	}
+	if *devDir != "" {
+		cfg.DevDir = *devDir
 	}
 	g, err := guest.New(cfg, *root, log)
 	if err != nil {

@@ -69,6 +69,25 @@ with `--config-url` and `--config-token-file` (or the `AZIMA_CONFIG*`
 environment variables). See `deploy/host.example.yaml` and
 `deploy/guest.example.yaml`. `deploy/azima.service` is the host unit.
 
+## Workbench image
+
+`workbench/` builds `ghcr.io/carlos-sarmiento/azima-workbench` (published on
+every push to `main`). It runs only under the `kata-azima` Docker runtime with
+`CAP_SYS_ADMIN`. The entrypoint mounts the VM's own sysfs and devtmpfs under
+`/run/azima`, seeds the persistent `/home/agent`, reinstalls packages listed in
+`~/.workbench/apt-packages`, fetches the guest config from Kalip (or uses a
+mounted `/run/azima/guest.yaml`), and runs `sshd` plus `azima guest`.
+
+Deployment mounts:
+
+| Path                   | Content                                                  |
+| ---------------------- | -------------------------------------------------------- |
+| `/run/secrets`         | `ssh_host_ed25519_key`, `authorized_keys`, `kalip-token` |
+| `/home/agent`          | persistent agent home                                    |
+| `/etc/resolv.conf`     | a real resolver (Docker's 127.0.0.11 fails inside Kata)  |
+
+Environment: `KALIP_INIT_URL` and `KALIP_INIT_TOKEN_FILE`.
+
 ## Development
 
 ```sh
