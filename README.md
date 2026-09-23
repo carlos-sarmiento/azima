@@ -80,6 +80,13 @@ workflow for agents.
 
 The USB/IP listener is separate (`listen.usbip`).
 
+For hands-on testing, `AZIMA_DEBUG_LISTEN=127.0.0.1:8742` adds a second
+`POST /mcp` that skips Nebartva: the caller names its agent in the
+`X-Azima-Agent` header, and port claims get a one-hour grant that is always
+active. The address must be loopback, so the endpoint is reachable only with
+`docker exec` into the host's container; the public endpoint keeps requiring
+Nebartva. Leave it unset in normal operation.
+
 ## Configuration
 
 Both modes read strict YAML from `--config FILE` (mode 0600) or from Kalip

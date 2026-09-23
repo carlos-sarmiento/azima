@@ -306,8 +306,12 @@ func (g *Guest) detach(port int, devID uint32) {
 }
 
 // discoverTTYs waits for the kernel to enumerate the device's tty nodes.
+//
+// It keeps looking for as long as the session lives: enumeration can wait
+// several seconds behind a previous device's teardown (the kernel's 5 s USB
+// control timeout), and a device with no tty is only polled cheaply.
 func (g *Guest) discoverTTYs(ctx context.Context, s *session) {
-	for i := 0; i < 50 && ctx.Err() == nil; i++ {
+	for start := time.Now(); ctx.Err() == nil; {
 		p, err := g.vhci.Port(s.vhciPort)
 		if err == nil && p.LocalBusID != "" {
 			if ttys := g.vhci.TTYs(p.LocalBusID); len(ttys) > 0 && g.shareTTYs(ttys) {
@@ -318,7 +322,14 @@ func (g *Guest) discoverTTYs(ctx context.Context, s *session) {
 				return
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		delay := 100 * time.Millisecond
+		if time.Since(start) > 15*time.Second {
+			delay = time.Second
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
 	}
 }
 

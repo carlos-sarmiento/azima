@@ -106,7 +106,19 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	manager, err := claims.New(filepath.Join(cfg.StateDir, "claims.json"), ports, sysfs, auth, inventory, log)
+	// AZIMA_DEBUG_LISTEN adds a loopback-only MCP endpoint that skips Nebartva
+	// for hands-on testing (reach it with docker exec). The public endpoint
+	// keeps requiring Nebartva either way.
+	debugListen := os.Getenv("AZIMA_DEBUG_LISTEN")
+	var grants claims.Grants = auth
+	if debugListen != "" {
+		host, _, err := net.SplitHostPort(debugListen)
+		if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("AZIMA_DEBUG_LISTEN %q must be a loopback address", debugListen)
+		}
+		grants = debugGrants{auth}
+	}
+	manager, err := claims.New(filepath.Join(cfg.StateDir, "claims.json"), ports, sysfs, grants, inventory, log)
 	if err != nil {
 		return err
 	}
@@ -145,9 +157,17 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		return err
 	}
 	importer := &hostapi.Importer{Workbenches: workbenches, Claims: manager, Kernel: sysfs, Log: log}
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	go func() { errc <- httpServer.ListenAndServe() }()
 	go func() { errc <- importer.Serve(usbipLn) }()
+	if debugListen != "" {
+		debugMux := http.NewServeMux()
+		debugMux.Handle("POST /mcp", &mcp.Server{Auth: mcp.DebugAuth{Log: log}, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log})
+		debugServer := &http.Server{Addr: debugListen, Handler: debugMux, ReadHeaderTimeout: 10 * time.Second}
+		go func() { errc <- debugServer.ListenAndServe() }()
+		defer debugServer.Close()
+		log.Warn("debug MCP listener enabled: calls there skip Nebartva", "listen", debugListen)
+	}
 	log.Info("azima host started", "version", version, "http", cfg.Listen.HTTP, "usbip", cfg.Listen.USBIP, "devices", len(inventory.Devices()))
 	select {
 	case <-ctx.Done():
@@ -161,6 +181,17 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		err = nil
 	}
 	return err
+}
+
+// debugGrants reports the debug listener's invented grants as active and
+// asks Nebartva about every other grant.
+type debugGrants struct{ claims.Grants }
+
+func (g debugGrants) GrantActive(ctx context.Context, grantID string) (bool, error) {
+	if strings.HasPrefix(grantID, mcp.DebugGrantPrefix) {
+		return true, nil
+	}
+	return g.Grants.GrantActive(ctx, grantID)
 }
 
 // watchInventory rescans on USB uevents. If the netlink socket fails the
