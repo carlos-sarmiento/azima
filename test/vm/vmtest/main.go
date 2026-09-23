@@ -32,6 +32,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -351,6 +352,11 @@ func reidentify(product, serial string, gap time.Duration) {
 	must(os.WriteFile(udc, []byte("dummy_udc.0"), 0))
 }
 
+func readFile(path string) string {
+	b, _ := os.ReadFile(path)
+	return string(b)
+}
+
 func asList(v any) []any { l, _ := v.([]any); return l }
 
 // ---- workbench status and serial I/O
@@ -583,6 +589,34 @@ usb:
 	busy.Close()
 	reidentify("0x0104", "AZIMAE2E", 150*time.Millisecond)
 	check("change back after a busy tty reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2g") == nil }))
+	// As a flashing tool resetting the board does: toggle DTR/RTS while the
+	// device changes identity. Each toggle is a synchronous control transfer;
+	// one in flight at the disconnect must not stall the reattach.
+	lines := raw(guestTTY())
+	stop = make(chan struct{})
+	go func() {
+		bits := uintptr(0x2 | 0x4)                             // TIOCM_DTR | TIOCM_RTS
+		for req := uintptr(0x5416); ; req ^= 0x5416 ^ 0x5417 { // TIOCMBIS, TIOCMBIC
+			select {
+			case <-stop:
+				return
+			default:
+				syscall.Syscall(syscall.SYS_IOCTL, lines.Fd(), req, uintptr(unsafe.Pointer(&bits)))
+			}
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	began := time.Now()
+	reidentify("0x0105", "AZIMABOOT", 150*time.Millisecond)
+	close(stop)
+	back := waitFor(20*time.Second, func() bool { return guestTTY() != "" })
+	took := time.Since(began)
+	lines.Close()
+	fmt.Printf("INFO  tty back %.1fs after an identity change during modem-line toggles\n", took.Seconds())
+	fast := !strings.Contains(readFile("/proc/cmdline"), "azima_kernel=1") || took < 3*time.Second
+	check("reattach during modem-line toggles is prompt", back && fast && serialWorks("2h") == nil, took)
+	reidentify("0x0104", "AZIMAE2E", 150*time.Millisecond)
+	check("change back after modem-line toggles reconnects", waitFor(20*time.Second, func() bool { return guestTTY() != "" && serialWorks("2i") == nil }))
 
 	auth.setDown(true)
 	time.Sleep(12 * time.Second)

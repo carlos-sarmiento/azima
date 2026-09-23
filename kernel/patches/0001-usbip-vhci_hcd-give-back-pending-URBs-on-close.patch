@@ -1,0 +1,77 @@
+usbip: vhci_hcd: give back pending URBs when a connection closes
+
+When a USB/IP connection closes, vhci_shutdown_connection() gives back only
+URBs with a pending unlink and expects the detached device's drivers to
+unlink the rest from their disconnect callbacks. A synchronous transfer
+started from user space, such as a cdc-acm TIOCMSET that sets DTR/RTS, is
+not unlinked by any driver: it waits out usb_control_msg()'s 5 s timeout
+while the device's teardown, and every later hub event, waits behind it.
+Boards that reset when a flashing tool toggles DTR/RTS then take over 5 s
+to reappear on the virtual host controller instead of about one second.
+
+Give back every URB still queued for transmission or awaiting a reply with
+-ESHUTDOWN, as a host controller does when a device is unplugged.
+
+Azima carries this patch for its Kata guest kernel.
+
+--- a/drivers/usb/usbip/vhci_hcd.c	2026-09-23 11:59:19.414356571 -0500
++++ b/drivers/usb/usbip/vhci_hcd.c	2026-09-23 11:59:19.435752194 -0500
+@@ -1029,6 +1029,50 @@
+ }
+ 
+ /*
++ * Give back every URB still pending on vdev once its connection is gone, as
++ * a host controller does when a device is unplugged. Otherwise a synchronous
++ * transfer in flight (a tty ioctl setting DTR/RTS) waits out its full timeout,
++ * holding up the detached device's teardown and every later hub event.
++ */
++static void vhci_giveback_pending(struct vhci_device *vdev)
++{
++	struct vhci_hcd *vhci_hcd = vdev_to_vhci_hcd(vdev);
++	struct usb_hcd *hcd = vhci_hcd_to_hcd(vhci_hcd);
++	struct vhci *vhci = vhci_hcd->vhci;
++	struct list_head *lists[] = { &vdev->priv_tx, &vdev->priv_rx };
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&vhci->lock, flags);
++	spin_lock(&vdev->priv_lock);
++	for (i = 0; i < ARRAY_SIZE(lists); i++) {
++		while (!list_empty(lists[i])) {
++			struct vhci_priv *priv;
++			struct urb *urb;
++
++			priv = list_first_entry(lists[i], struct vhci_priv, list);
++			urb = priv->urb;
++			list_del(&priv->list);
++			kfree(priv);
++			urb->hcpriv = NULL;
++			urb->status = -ESHUTDOWN;
++
++			usb_hcd_unlink_urb_from_ep(hcd, urb);
++
++			spin_unlock(&vdev->priv_lock);
++			spin_unlock_irqrestore(&vhci->lock, flags);
++
++			usb_hcd_giveback_urb(hcd, urb, urb->status);
++
++			spin_lock_irqsave(&vhci->lock, flags);
++			spin_lock(&vdev->priv_lock);
++		}
++	}
++	spin_unlock(&vdev->priv_lock);
++	spin_unlock_irqrestore(&vhci->lock, flags);
++}
++
++/*
+  * The important thing is that only one context begins cleanup.
+  * This is why error handling and cleanup become simple.
+  * We do not want to consider race condition as possible.
+@@ -1063,6 +1107,7 @@
+ 	pr_info("release socket\n");
+ 
+ 	vhci_device_unlink_cleanup(vdev);
++	vhci_giveback_pending(vdev);
+ 
+ 	/*
+ 	 * rh_port_disconnect() is a trigger of ...
