@@ -10,6 +10,14 @@ mkdir -p /run/azima/root/sys /run/azima/devtmpfs
 mountpoint -q /run/azima/root/sys || mount -t sysfs sysfs /run/azima/root/sys
 mountpoint -q /run/azima/devtmpfs || mount -t devtmpfs devtmpfs /run/azima/devtmpfs
 
+# Deployments may map the agent to a host service uid so the shared home is
+# not owned by an unrelated host account (Kata shares files by numeric id).
+if [ -n "${AGENT_UID:-}" ] && [ "$(id -u agent)" != "$AGENT_UID" ]; then
+    groupmod -g "$AGENT_UID" agent
+    usermod -u "$AGENT_UID" -g "$AGENT_UID" agent
+    chown -R agent:agent /home/agent
+fi
+
 # The home volume persists user-level tools; seed it on first start.
 if [ ! -e /home/agent/.profile ]; then
     cp -rn /etc/skel/. /home/agent/

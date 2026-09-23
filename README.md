@@ -86,7 +86,8 @@ Deployment mounts:
 | `/home/agent`          | persistent agent home                                    |
 | `/etc/resolv.conf`     | a real resolver (Docker's 127.0.0.11 fails inside Kata)  |
 
-Environment: `KALIP_INIT_URL` and `KALIP_INIT_TOKEN_FILE`.
+Environment: `KALIP_INIT_URL` and `KALIP_INIT_TOKEN_FILE`, and optionally
+`AGENT_UID` to map the `agent` user (and its group) to a host service uid.
 
 ## Development
 
