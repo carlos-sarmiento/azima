@@ -99,9 +99,24 @@ the grant lasts. Ask for the shortest grant that covers the work.
    expires. Release the grant with Nebartva `release_grant` only after
    releasing the port.
 
-Boards that reset or re-enumerate are reattached automatically, including
-under a new USB identity; check `workbench status` again because the tty name
-may change.
+### Devices come and go
+
+A USB device disconnects and reappears whenever it resets: after flashing,
+when it enters or leaves a bootloader, when its firmware crashes or reboots,
+or when it is power-cycled. It may come back as a different device (another
+USB ID and product name) with a different tty. Azima reattaches whatever
+appears on your port, so you never need a new grant for this, but:
+
+- A program that had the tty open loses it at that moment and usually fails
+  with an I/O error or "device not found". That is expected, not a broken
+  device. Many tools reset the device themselves, so a failure right after
+  such a reset is normally this.
+- The device takes a moment to return: typically 1 to 5 seconds, sometimes
+  longer when a program had its tty open. Wait until `workbench status` shows
+  a tty on the port again, then retry the command once.
+- Never cache a tty name across a reset. Read it from `workbench status` each
+  time, or use `/run/azima/dev/<port>/`, which always holds the port's
+  current ttys.
 
 ## Troubleshooting
 
@@ -113,5 +128,9 @@ may change.
   Nebartva; the port reconnects once it can.
 - **Disconnected unexpectedly:** your grant was revoked or expired. Request a
   new grant and attach again.
-- **No tty in `workbench status`:** wait a few seconds after `attach_port`; if
-  it stays empty, `release_port` and attach again.
+- **Command failed with an I/O error or the tty vanished:** the device reset
+  and is re-enumerating (see "Devices come and go"). Wait for its tty in
+  `workbench status`, then retry.
+- **No tty in `workbench status`:** wait up to 15 seconds after `attach_port`
+  or a reset; some devices have no serial interface at all. If a serial
+  device still shows none, `release_port` and attach again.
