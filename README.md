@@ -8,9 +8,10 @@ point.
 
 Grants are per port because a port is what Azima can actually control: a
 board changes its USB identity when it enters a bootloader, and a hub puts
-several devices behind one port. Ports are named where they sit on the host
-(on a Raspberry Pi 4: `upper-blue`, `lower-blue`, `upper-black`,
-`lower-black`), so people and agents describe them the same way.
+several devices behind one port. The deployed seven-port hub uses
+`port-1` through `port-7`, with each name covering both USB 2 and USB 3 paths
+of one socket. The Raspberry Pi's own ports are excluded. Use `list_ports`
+for the configured names and connected devices.
 
 One static binary has two modes:
 

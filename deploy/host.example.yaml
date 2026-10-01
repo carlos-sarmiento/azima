@@ -12,12 +12,15 @@ workbenches:
     token_sha256: <sha256 hex of alice's workbench token>
 usb:
   deny: []   # extra "vid:pid" or bus IDs that must never be lent
-  # Lendable ports: name -> the bus IDs the physical port enumerates as. A
-  # grant lends the port and everything plugged into it (behind a hub too).
-  # Raspberry Pi 4 Model B: USB 2 bus IDs behind the VL805's internal hub, plus
-  # the blue ports' USB 3 bus IDs.
+  # Verified seven-port hub mapping; the hub stays in the Pi's lower-blue
+  # socket. Each grant covers both USB 2 and USB 3 paths of one hub socket.
+  # Pi ports and the hub's upstream paths are deliberately not lendable.
+  # Re-map these bus IDs if using different hardware or an upstream socket.
   ports:
-    upper-blue: ["1-1.1", "2-1"]
-    lower-blue: ["1-1.2", "2-2"]
-    upper-black: ["1-1.3"]
-    lower-black: ["1-1.4"]
+    port-1: ["1-1.2.3", "2-2.3"]
+    port-2: ["1-1.2.4", "2-2.4"]
+    port-3: ["1-1.2.1", "2-2.1"]
+    port-4: ["1-1.2.2.3", "2-2.2.3"]
+    port-5: ["1-1.2.2.4", "2-2.2.4"]
+    port-6: ["1-1.2.2.1", "2-2.2.1"]
+    port-7: ["1-1.2.2.2", "2-2.2.2"]

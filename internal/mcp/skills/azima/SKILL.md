@@ -5,8 +5,8 @@ name: azima
 
 # Azima
 
-Azima lends the USB ports of the Azima host, a Raspberry Pi 4. You borrow a
-**port**, not a single device: everything plugged into that port is attached
+Azima lends the seven ports of a USB hub connected to a Raspberry Pi 4. You
+borrow a **port**, not a single device: everything plugged into that port is attached
 to **your workbench**, a sandboxed Linux machine that only you can reach. That
 includes a board that re-enumerates under another USB identity (for example
 an ESP32 entering its bootloader), a device plugged in later, and every device
@@ -15,19 +15,26 @@ yours.
 
 ## Ports
 
-The host's ports are named by where they are on the Pi, so people and agents
-can talk about them the same way:
+The hub's seven physical sockets are named `port-1` through `port-7`:
 
-| Port          | Where                     |
-| ------------- | ------------------------- |
-| `upper-blue`  | Blue (USB 3) port, upper  |
-| `lower-blue`  | Blue (USB 3) port, lower  |
-| `upper-black` | Black (USB 2) port, upper |
-| `lower-black` | Black (USB 2) port, lower |
+| Port     | Where        |
+| -------- | ------------ |
+| `port-1` | Hub socket 1 |
+| `port-2` | Hub socket 2 |
+| `port-3` | Hub socket 3 |
+| `port-4` | Hub socket 4 |
+| `port-5` | Hub socket 5 |
+| `port-6` | Hub socket 6 |
+| `port-7` | Hub socket 7 |
 
-`list_ports` shows every port, what is plugged into it right now (vendor,
-product, serial), and who holds it. Find the device you want there, then
-borrow its port.
+Each name covers both the USB 2 and USB 3 paths of that socket. Request a
+single `usb.port` grant, for example `{"port": "port-1"}`, regardless of
+connection speed. The Raspberry Pi's own USB ports are not available to borrow.
+
+Use `list_ports` as the source of truth for configured names, connected devices
+(vendor, product, serial), and current holders. Find the device you want there,
+then borrow its port. USB hubs themselves are never lent; devices connected
+behind a hub on a borrowed port are included.
 
 ## What works
 
