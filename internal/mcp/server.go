@@ -122,7 +122,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var status int
 	var call toolCall
 	switch req.Method {
-	case "initialize", "tools/list", "skills/list", "resources/read", "ping", "notifications/initialized":
+	// server/discover is the MCP 2026-07-28 connection probe. It returns the
+	// same metadata as initialize and clients treat a 401/403 on it as a fatal
+	// connect error, so it needs identity only. Azima does not implement it;
+	// the dispatcher answers method-not-found and clients fall back to
+	// initialize.
+	case "initialize", "server/discover", "tools/list", "skills/list", "resources/read", "ping", "notifications/initialized":
 		decision, status = s.Auth.AuthenticateIdentity(r.Context(), r, body)
 	case "tools/call":
 		cap, port, ok := "", "", false

@@ -147,3 +147,42 @@ func TestProtocolEdges(t *testing.T) {
 		t.Fatalf("tools/list: %s", w.Body)
 	}
 }
+
+// identityOnly authenticates an X-Agent caller and fails every grant check,
+// so a request it admits went through the identity-only path.
+type identityOnly struct{ fakeAuth }
+
+func (identityOnly) AuthenticateIdentity(_ context.Context, r *http.Request, _ []byte) (nebartva.Decision, int) {
+	if r.Header.Get("X-Agent") == "" {
+		return nebartva.Decision{}, http.StatusUnauthorized
+	}
+	return nebartva.Decision{AgentID: r.Header.Get("X-Agent")}, 0
+}
+
+func TestServerDiscoverNeedsIdentityOnly(t *testing.T) {
+	s := server(t)
+	s.Auth = identityOnly{}
+	post := func(agent, method string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":{}}`))
+		if agent != "" {
+			r.Header.Set("X-Agent", agent)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	if w := post("bob", "initialize"); w.Code != 200 || !strings.Contains(w.Body.String(), `"result"`) {
+		t.Fatalf("initialize: %d %s", w.Code, w.Body)
+	}
+	// Not implemented, so a JSON-RPC method-not-found with HTTP 200: the
+	// client falls back to initialize instead of failing the connection.
+	if w := post("bob", "server/discover"); w.Code != 200 || !strings.Contains(w.Body.String(), `"code":-32601`) {
+		t.Fatalf("server/discover: %d %s", w.Code, w.Body)
+	}
+	if w := post("", "server/discover"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous server/discover: %d %s", w.Code, w.Body)
+	}
+	if code, _, body := call(t, s, "bob", "list_ports", map[string]any{}); code != 403 {
+		t.Fatalf("ungranted tools/call: %d %s", code, body)
+	}
+}
