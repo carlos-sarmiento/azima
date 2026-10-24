@@ -256,7 +256,7 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 		}
 		return Decision{}, http.StatusForbidden
 	}
-	if d.GrantID == "" || d.Scope == "" || d.Reason != "" || (expires != nil && *expires <= now) {
+	if d.GrantID == "" || d.Scope == "" || d.Reason != "" || *d.Retry || (expires != nil && *expires <= now) {
 		return Decision{}, http.StatusServiceUnavailable
 	}
 	agentID, err := attestedAgent(attestation)

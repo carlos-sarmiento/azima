@@ -143,6 +143,7 @@ func TestAuthorizeFailClosed(t *testing.T) {
 		"no scope":        {`{"version":"` + version + `","allowed":true,"grant_id":"g","expires_at":null,"retry":false}`, 200, 503},
 		"unknown scope":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"world","expires_at":null,"retry":false}`, 200, 503},
 		"expired":         {fmt.Sprintf(`{"version":"%s","allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false}`, version, time.Now().Unix()-1), 200, 503},
+		"retried allow":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"session","expires_at":null,"retry":true}`, 200, 503},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
