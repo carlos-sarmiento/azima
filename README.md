@@ -56,9 +56,12 @@ MCP endpoint: `POST /mcp`. Tools:
 
 - `list_ports` shows every configured port, the devices on it (vendor,
   product, serial, bus ID), and who holds it.
-- `usb.list` grants may be standing. `usb.port` grants are finite, 300 to
-  259,200 seconds, and cover everything plugged into the port while they
-  last.
+- Agents request `usb.list` at agent scope, standing or finite. They request
+  `usb.port` at session scope, never standing, for 300 to 259,200 seconds;
+  the validation callback refuses any other request. A port grant covers
+  everything plugged into the port while it lasts.
+- Each tool call asks Nebartva whether the calling session holds the grant,
+  with agent fallback, and honors whichever grant Nebartva finds.
 - `release_port` ends the claim but never the grant.
 - A grant that is released, revoked, or expired ends the claim and drops the
   connection. Grants are checked every 5 seconds per claim. If Nebartva is

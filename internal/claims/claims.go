@@ -53,7 +53,7 @@ type Claim struct {
 	Port            string    `json:"port"`
 	AgentID         string    `json:"agent_id"`
 	GrantID         string    `json:"grant_id"`
-	GrantExpiresAt  time.Time `json:"grant_expires_at"`
+	GrantExpiresAt  time.Time `json:"grant_expires_at"` // zero for a standing grant
 	ClaimedAt       time.Time `json:"claimed_at"`
 	LastConfirmedAt time.Time `json:"last_confirmed_at"`
 	Suspended       bool      `json:"suspended,omitempty"`
@@ -187,10 +187,17 @@ func (m *Manager) Changed() {
 	m.bump()
 }
 
-// Claim creates or refreshes agentID's claim on port under grantID.
+// expired reports whether the claim's grant has run out. A standing grant
+// never expires here; grant checks still end it on release or revocation.
+func (c *Claim) expired(now time.Time) bool {
+	return !c.GrantExpiresAt.IsZero() && !now.Before(c.GrantExpiresAt)
+}
+
+// Claim creates or refreshes agentID's claim on port under grantID. A zero
+// expiresAt means a standing grant.
 func (m *Manager) Claim(agentID, port, grantID string, expiresAt time.Time) (Claim, error) {
 	now := m.now()
-	if !expiresAt.After(now) {
+	if !expiresAt.IsZero() && !expiresAt.After(now) {
 		return Claim{}, ErrGrantExpired
 	}
 	if !m.ports[port] {
@@ -353,7 +360,7 @@ func (m *Manager) Holders(viewer string) map[string]Holder {
 	out := map[string]Holder{}
 	for port, c := range m.claims {
 		h := Holder{AgentID: c.AgentID, Since: c.ClaimedAt, State: portState(m.attachments(c, devices))}
-		if c.AgentID == viewer {
+		if c.AgentID == viewer && !c.GrantExpiresAt.IsZero() {
 			t := c.GrantExpiresAt
 			h.GrantExpiresAt = &t
 		}
@@ -375,7 +382,7 @@ func (m *Manager) AuthorizeImport(agentID, busID string) (port, deviceID string,
 			continue
 		}
 		c, held := m.claims[d.Port]
-		if held && c.AgentID == agentID && !c.Suspended && now.Before(c.GrantExpiresAt) {
+		if held && c.AgentID == agentID && !c.Suspended && !c.expired(now) {
 			return d.Port, d.ID, true
 		}
 	}
@@ -406,7 +413,7 @@ func (m *Manager) Tick(ctx context.Context) {
 	m.mu.Lock()
 	changed := false
 	for port, c := range m.claims {
-		if !now.Before(c.GrantExpiresAt) {
+		if c.expired(now) {
 			expired = append(expired, due{port, c.GrantID})
 			continue
 		}

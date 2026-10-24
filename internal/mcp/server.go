@@ -149,7 +149,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if status == http.StatusForbidden {
 			payload, _ := json.Marshal(nebartva.Payload(cap, port))
-			http.Error(w, fmt.Sprintf("Nebartva grant required: type %s, payload %s, service %s, scope agent", cap, payload, nebartva.ServiceID), status)
+			hint := fmt.Sprintf("Nebartva grant required: type %s, payload %s, service %s, scope %s", cap, payload, nebartva.ServiceID, nebartva.ScopeFor(cap))
+			if cap == nebartva.CapPort {
+				hint += ", standing false"
+			}
+			http.Error(w, hint, status)
 			return
 		}
 	default:
@@ -234,10 +238,11 @@ func (s *Server) call(d nebartva.Decision, call toolCall) (any, error) {
 		return map[string]any{"ports": out}, nil
 	case "attach_port":
 		port, _ := s.portArg(call)
-		if d.ExpiresAt == nil {
-			return nil, &toolError{"port grants must be finite"}
+		var expiresAt time.Time // zero: a standing grant Nebartva chose to honor
+		if d.ExpiresAt != nil {
+			expiresAt = *d.ExpiresAt
 		}
-		c, err := s.Claims.Claim(agent, port, d.GrantID, *d.ExpiresAt)
+		c, err := s.Claims.Claim(agent, port, d.GrantID, expiresAt)
 		var held *claims.HeldError
 		switch {
 		case errors.As(err, &held):
@@ -247,9 +252,13 @@ func (s *Server) call(d nebartva.Decision, call toolCall) (any, error) {
 		case err != nil:
 			return nil, err
 		}
+		var grantExpiresAt any // null for a standing grant
+		if !c.GrantExpiresAt.IsZero() {
+			grantExpiresAt = c.GrantExpiresAt.UTC().Format(time.RFC3339)
+		}
 		return map[string]any{
 			"port":             port,
-			"grant_expires_at": c.GrantExpiresAt.UTC().Format(time.RFC3339),
+			"grant_expires_at": grantExpiresAt,
 			"workbench":        fmt.Sprintf("Your workbench attaches everything on the %s port within seconds, including devices plugged in later. Run `workbench status` to see each device's tty (for example /dev/ttyACM0; also linked at /run/azima/dev/%s/).", port, port),
 		}, nil
 	case "release_port":
@@ -300,7 +309,7 @@ func (s *Server) tools() []map[string]any {
 	}
 	return []map[string]any{
 		{"name": "list_ports", "description": "List the Azima host's USB ports, the devices plugged into each, and who holds them (held_by). Needs a usb.list grant.", "inputSchema": map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}},
-		{"name": "attach_port", "description": "Claim a USB port and attach everything plugged into it (now or later, including devices behind a hub) to your workbench. Needs a finite usb.port grant for that port (5 minutes to 72 hours). While the grant lasts you may attach and release as often as you like.", "inputSchema": port},
+		{"name": "attach_port", "description": "Claim a USB port and attach everything plugged into it (now or later, including devices behind a hub) to your workbench. Needs a usb.port grant for that port, requested with scope session, standing false, and ttl_seconds 300 to 259200 (5 minutes to 72 hours). While the grant lasts you may attach and release as often as you like.", "inputSchema": port},
 		{"name": "release_port", "description": "Detach a port you hold and let other agents claim it. Does not release your Nebartva grant.", "inputSchema": port},
 	}
 }

@@ -191,6 +191,31 @@ func TestExpiryDeadline(t *testing.T) {
 	}
 }
 
+// A standing grant, which only an operator decision in Nebartva can produce
+// for a port, never expires here but still ends on revocation.
+func TestStandingGrantClaimEndsOnlyOnRevocation(t *testing.T) {
+	r := newRig(t)
+	if _, err := r.m.Claim("alice", "upper-blue", "g1", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(3 * time.Hour)
+	if _, _, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok {
+		t.Fatal("standing claim refused an import")
+	}
+	if h := r.m.Holders("alice")["upper-blue"]; h.AgentID != "alice" || h.GrantExpiresAt != nil {
+		t.Fatalf("standing holder: %+v", h)
+	}
+	r.load(t)
+	if _, _, ok := r.m.AuthorizeImport("alice", "1-1.1"); !ok {
+		t.Fatal("standing claim not restored")
+	}
+	r.grants.active["g1"] = false
+	r.advance(5 * time.Second)
+	if _, ok := r.m.Holders("x")["upper-blue"]; ok {
+		t.Fatal("revoked standing grant must end the claim")
+	}
+}
+
 func TestOutageToleranceSuspendAndResume(t *testing.T) {
 	r := newRig(t)
 	r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))

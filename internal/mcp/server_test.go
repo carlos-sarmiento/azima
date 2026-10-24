@@ -18,8 +18,11 @@ import (
 )
 
 // fakeAuth identifies the agent from a test header and grants what the
-// grants map allows.
-type fakeAuth struct{ grants map[string]bool }
+// grants map allows, as standing grants when standing is set.
+type fakeAuth struct {
+	grants   map[string]bool
+	standing bool
+}
 
 func (f fakeAuth) AuthenticateIdentity(_ context.Context, r *http.Request, _ []byte) (nebartva.Decision, int) {
 	return nebartva.Decision{AgentID: r.Header.Get("X-Agent")}, 0
@@ -29,6 +32,9 @@ func (f fakeAuth) Authorize(_ context.Context, r *http.Request, _ []byte, cap, d
 	agent := r.Header.Get("X-Agent")
 	if !f.grants[agent+" "+cap+" "+device] {
 		return nebartva.Decision{}, http.StatusForbidden
+	}
+	if f.standing {
+		return nebartva.Decision{AgentID: agent, GrantID: agent + "-grant"}, 0
 	}
 	exp := time.Now().Add(time.Hour)
 	return nebartva.Decision{AgentID: agent, GrantID: agent + "-grant", ExpiresAt: &exp}, 0
@@ -77,10 +83,10 @@ func TestToolsFlow(t *testing.T) {
 	s := server(t)
 	dev := map[string]any{"port": "upper-blue"}
 
-	if code, _, body := call(t, s, "bob", "list_ports", map[string]any{}); code != 403 || !strings.Contains(body, `type usb.list, payload {"resource":"azima"}`) {
+	if code, _, body := call(t, s, "bob", "list_ports", map[string]any{}); code != 403 || !strings.Contains(body, `type usb.list, payload {"resource":"azima"}, service azima, scope agent`) || strings.Contains(body, "standing false") {
 		t.Fatalf("ungranted list: %d %s", code, body)
 	}
-	if code, _, body := call(t, s, "bob", "attach_port", dev); code != 403 || !strings.Contains(body, `type usb.port, payload {"port":"upper-blue"}`) {
+	if code, _, body := call(t, s, "bob", "attach_port", dev); code != 403 || !strings.Contains(body, `type usb.port, payload {"port":"upper-blue"}, service azima, scope session, standing false`) {
 		t.Fatalf("ungranted attach: %d %s", code, body)
 	}
 	if _, out, _ := call(t, s, "alice", "attach_port", dev); out["result"].(map[string]any)["isError"] == true {
@@ -114,6 +120,23 @@ func TestToolsFlow(t *testing.T) {
 	}
 	if _, out, _ = call(t, s, "carol", "attach_port", dev); out["result"].(map[string]any)["isError"] == true {
 		t.Fatalf("carol attach after release: %v", out)
+	}
+}
+
+// Nebartva decides which grant applies; a standing port grant it reports
+// (an operator override) is honored.
+func TestStandingPortGrantIsHonored(t *testing.T) {
+	s := server(t)
+	auth := s.Auth.(fakeAuth)
+	auth.standing = true
+	s.Auth = auth
+	_, out, _ := call(t, s, "alice", "attach_port", map[string]any{"port": "upper-blue"})
+	res := out["result"].(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("standing attach: %v", res)
+	}
+	if sc := res["structuredContent"].(map[string]any); sc["port"] != "upper-blue" || sc["grant_expires_at"] != nil {
+		t.Fatalf("standing attach result: %v", sc)
 	}
 }
 

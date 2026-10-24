@@ -29,7 +29,22 @@ const (
 	version    = "nebartva.request-authorization.v1"
 	authnVer   = "nebartva.request-authentication.v1"
 	listTarget = "azima"
+
+	ScopeAgent   = "agent"
+	ScopeSession = "session"
 )
+
+// capabilityScope is the grant scope agents must request for each
+// capability; the validation callback refuses any other. A usb.port grant
+// lends hardware to the one verified session that asked for it; usb.list is
+// read-only and may follow the agent. Authorization does not use it: every
+// check asks Nebartva about the calling session with agent fallback, and
+// Nebartva decides which grant, if any, applies.
+var capabilityScope = map[string]string{CapList: ScopeAgent, CapPort: ScopeSession}
+
+// ScopeFor returns the scope agents must request for capability, or "" if it
+// is unknown.
+func ScopeFor(capability string) string { return capabilityScope[capability] }
 
 type Config struct {
 	AuthorityURL, ServiceToken, ValidationToken string
@@ -88,7 +103,9 @@ func Payload(capability, port string) map[string]string {
 	return map[string]string{"resource": listTarget}
 }
 
-// Decision is a verified authorization.
+// Decision is a verified authorization. Azima honors whichever grant
+// Nebartva found, whatever its scope or duration, so operator decisions in
+// Nebartva always take effect.
 type Decision struct {
 	AgentID   string
 	GrantID   string
@@ -209,7 +226,7 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 		}
 		return Decision{AgentID: d.AgentID}, 0
 	}
-	raw, status := a.post(ctx, "/v1/request-authorize", map[string]any{"version": version, "request_attestation": attestation, "observed_request": binding, "capability": map[string]any{"type": capability, "payload": payload, "scope": "agent"}, "operation": operation})
+	raw, status := a.post(ctx, "/v1/request-authorize", map[string]any{"version": version, "request_attestation": attestation, "observed_request": binding, "capability": map[string]any{"type": capability, "payload": payload, "scope": ScopeSession, "allow_agent_fallback": true}, "operation": operation})
 	if status != 0 {
 		return Decision{}, status
 	}
@@ -226,7 +243,7 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 	if decode(raw, &d) != nil || d.Version != version || d.Allowed == nil || d.Retry == nil || len(d.ExpiresAt) == 0 || len(d.CorrelationID) > 128 || len(d.GrantID) > 128 || len(d.Reason) > 128 {
 		return Decision{}, http.StatusServiceUnavailable
 	}
-	if d.Scope != "" && d.Scope != "agent" && d.Scope != "session" {
+	if d.Scope != "" && d.Scope != ScopeAgent && d.Scope != ScopeSession {
 		return Decision{}, http.StatusServiceUnavailable
 	}
 	var expires *int64
@@ -239,12 +256,7 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 		}
 		return Decision{}, http.StatusForbidden
 	}
-	if d.GrantID == "" || d.Scope != "agent" || d.Reason != "" || (expires != nil && *expires <= now) {
-		return Decision{}, http.StatusServiceUnavailable
-	}
-	// Port access is never standing; a standing decision would mean the
-	// authority and this service disagree about the capability contract.
-	if capability == CapPort && expires == nil {
+	if d.GrantID == "" || d.Scope == "" || d.Reason != "" || (expires != nil && *expires <= now) {
 		return Decision{}, http.StatusServiceUnavailable
 	}
 	agentID, err := attestedAgent(attestation)
@@ -376,7 +388,7 @@ func (a *Authorizer) ValidateHandler(lookup PortLookup) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		invalid := func() { _ = json.NewEncoder(w).Encode(map[string]bool{"valid": false}) }
-		if decode(raw, &input) != nil || !ValidAgentID(input.AgentID) || input.SessionFingerprint == "" || len(input.SessionFingerprint) > 512 || input.Requested.Scope != "agent" {
+		if decode(raw, &input) != nil || !ValidAgentID(input.AgentID) || input.SessionFingerprint == "" || len(input.SessionFingerprint) > 512 || input.Requested.Scope != ScopeFor(input.Type) {
 			invalid()
 			return
 		}
@@ -397,7 +409,7 @@ func (a *Authorizer) ValidateHandler(lookup PortLookup) http.HandlerFunc {
 			payload = Payload(CapList, "")
 			title, summary = "List Azima USB ports", "See the Azima host's USB ports, what is plugged into each, and who holds them. Does not grant access to any port."
 			if !input.Requested.Standing {
-				alternatives = append(alternatives, option{Label: "Standing", Scope: "agent", Standing: true})
+				alternatives = append(alternatives, option{Label: "Standing", Scope: ScopeFor(CapList), Standing: true})
 			}
 		case CapPort:
 			port := input.Payload["port"]
@@ -415,7 +427,7 @@ func (a *Authorizer) ValidateHandler(lookup PortLookup) http.HandlerFunc {
 			}{{"30 minutes", 1800}, {"2 hours", 7200}, {"8 hours", 28800}, {"24 hours", 86400}, {"72 hours", MaxTTL}} {
 				if alt.ttl != *ttl {
 					v := alt.ttl
-					alternatives = append(alternatives, option{Label: alt.label, Scope: "agent", TTLSeconds: &v})
+					alternatives = append(alternatives, option{Label: alt.label, Scope: ScopeFor(CapPort), TTLSeconds: &v})
 				}
 			}
 		default:

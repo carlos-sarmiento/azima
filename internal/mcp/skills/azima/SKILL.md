@@ -90,20 +90,23 @@ installed with apt but not listed there is lost on recreation.
 
 ## Grants
 
-Every Azima tool needs a Nebartva grant for service `azima`, scope `agent`.
-When a tool returns "Nebartva grant required", call Nebartva `request_grant`
-with the type and payload from that message, then wait for approval.
+Every Azima tool needs a Nebartva grant for service `azima`. When a tool
+returns "Nebartva grant required", call Nebartva `request_grant` with the
+type, payload, and scope from that message, then wait for approval.
 
-| Grant type | Payload                 | Duration                                      |
-| ---------- | ----------------------- | --------------------------------------------- |
-| `usb.list` | `{"resource": "azima"}` | standing, or finite for 1 to 31536000 seconds |
-| `usb.port` | `{"port": "<port>"}`    | finite, 300 to 259200 seconds                 |
+| Grant type | Payload                 | Scope     | Duration                                      |
+| ---------- | ----------------------- | --------- | --------------------------------------------- |
+| `usb.list` | `{"resource": "azima"}` | `agent`   | standing, or finite for 1 to 31536000 seconds |
+| `usb.port` | `{"port": "<port>"}`    | `session` | finite, 300 to 259200 seconds                 |
 
 A `usb.port` grant covers the whole port and anything plugged into it while
-the grant lasts. Ask for the shortest grant that covers the work.
-For standing `usb.list`, set `standing: true` and omit `ttl_seconds`. For a
-finite grant, set `standing: false` and supply `ttl_seconds`. Include a purpose
-in every Nebartva `request_grant` call.
+the grant lasts, and only for the session that requested it; another session
+of the same agent needs its own grant. Ask for the shortest grant that covers
+the work. For `usb.port`, set `scope: "session"`, `standing: false`, and
+supply `ttl_seconds`. For standing `usb.list`, set `scope: "agent"`,
+`standing: true`, and omit `ttl_seconds`; for a finite `usb.list` grant, set
+`standing: false` and supply `ttl_seconds`. Include a purpose in every
+Nebartva `request_grant` call.
 
 ## Using a device
 

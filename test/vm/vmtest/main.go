@@ -110,9 +110,9 @@ func certs() (tls.Certificate, *x509.CertPool) {
 // ---- fake Nebartva
 
 type grant struct {
-	id, agent, typ, payload string
-	expires                 int64
-	revoked                 bool
+	id, agent, typ, payload, scope string
+	expires                        int64
+	revoked                        bool
 }
 
 type authority struct {
@@ -127,7 +127,12 @@ func (a *authority) grant(agent, typ string, payload map[string]string, ttl time
 	defer a.mu.Unlock()
 	a.n++
 	b, _ := json.Marshal(payload)
-	g := &grant{id: fmt.Sprintf("grant-%d", a.n), agent: agent, typ: typ, payload: string(b)}
+	// Port grants are session-scoped; the list grant follows the agent.
+	scope := "agent"
+	if typ == "usb.port" {
+		scope = "session"
+	}
+	g := &grant{id: fmt.Sprintf("grant-%d", a.n), agent: agent, typ: typ, payload: string(b), scope: scope}
 	if ttl > 0 {
 		g.expires = time.Now().Add(ttl).Unix()
 	}
@@ -189,18 +194,21 @@ func (a *authority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Capability  struct {
 				Type    string            `json:"type"`
 				Payload map[string]string `json:"payload"`
+				Scope   string            `json:"scope"`
+				// Nebartva falls back to an agent grant when the session has none.
+				AllowAgentFallback bool `json:"allow_agent_fallback"`
 			} `json:"capability"`
 		}
 		json.NewDecoder(r.Body).Decode(&in)
 		agent := agentOf(in.Attestation)
 		payload, _ := json.Marshal(in.Capability.Payload)
 		for _, g := range a.grants {
-			if g.agent == agent && g.typ == in.Capability.Type && g.payload == string(payload) && !g.revoked && (g.expires == 0 || g.expires > now) {
+			if g.agent == agent && g.typ == in.Capability.Type && g.payload == string(payload) && (g.scope == in.Capability.Scope || (g.scope == "agent" && in.Capability.AllowAgentFallback)) && !g.revoked && (g.expires == 0 || g.expires > now) {
 				exp := "null"
 				if g.expires != 0 {
 					exp = fmt.Sprint(g.expires)
 				}
-				fmt.Fprintf(w, `{"version":"nebartva.request-authorization.v1","allowed":true,"grant_id":%q,"scope":"agent","expires_at":%s,"correlation_id":"c","retry":false}`, g.id, exp)
+				fmt.Fprintf(w, `{"version":"nebartva.request-authorization.v1","allowed":true,"grant_id":%q,"scope":%q,"expires_at":%s,"correlation_id":"c","retry":false}`, g.id, g.scope, exp)
 				return
 			}
 		}

@@ -45,29 +45,87 @@ func mcpRequest(agent string, body []byte) *http.Request {
 	return r
 }
 
+// requestedCapability decodes the capability Azima sent to the authority.
+func requestedCapability(t *testing.T, r *http.Request) (capability map[string]json.RawMessage, digest string) {
+	t.Helper()
+	var v struct {
+		Observed struct {
+			Digest string `json:"body_sha256"`
+		} `json:"observed_request"`
+		Capability map[string]json.RawMessage `json:"capability"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
+		t.Errorf("decode: %v", err)
+	}
+	return v.Capability, v.Observed.Digest
+}
+
 func TestAuthorizeDeviceKeepsGrant(t *testing.T) {
 	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`)
 	expires := time.Now().Add(time.Hour).Unix()
 	a := authorizer(t, func(w http.ResponseWriter, r *http.Request) {
-		var v struct {
-			Observed struct {
-				Digest string `json:"body_sha256"`
-			} `json:"observed_request"`
-			Capability struct {
-				Type, Scope string
-				Payload     map[string]string
-			} `json:"capability"`
-		}
-		json.NewDecoder(r.Body).Decode(&v)
+		capability, got := requestedCapability(t, r)
 		digest := sha256.Sum256(body)
-		if r.URL.Path != "/v1/request-authorize" || r.Header.Get("Authorization") != "Bearer "+serviceToken || v.Capability.Type != CapPort || v.Capability.Scope != "agent" || v.Capability.Payload["port"] != "upper-blue" || len(v.Capability.Payload) != 1 || v.Observed.Digest != base64.RawURLEncoding.EncodeToString(digest[:]) {
-			t.Errorf("request contract mismatch: %+v", v)
+		if r.URL.Path != "/v1/request-authorize" || r.Header.Get("Authorization") != "Bearer "+serviceToken || got != base64.RawURLEncoding.EncodeToString(digest[:]) {
+			t.Errorf("request contract mismatch: %s %v", r.URL.Path, capability)
 		}
-		fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g1","scope":"agent","expires_at":%d,"retry":false}`, version, expires)
+		fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g1","scope":"session","expires_at":%d,"retry":false}`, version, expires)
 	})
 	d, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, CapPort, "upper-blue")
 	if status != 0 || d.AgentID != "alice" || d.GrantID != "g1" || d.ExpiresAt == nil || d.ExpiresAt.Unix() != expires {
 		t.Fatalf("%+v %d", d, status)
+	}
+}
+
+// Every check asks about the calling session with agent fallback, so
+// Nebartva alone decides which grant applies.
+func TestAuthorizeAsksForSessionWithAgentFallback(t *testing.T) {
+	body := []byte(`{}`)
+	for capability, payload := range map[string]string{CapPort: `{"port":"upper-blue"}`, CapList: `{"resource":"azima"}`} {
+		a := authorizer(t, func(w http.ResponseWriter, r *http.Request) {
+			c, _ := requestedCapability(t, r)
+			if len(c) != 4 || string(c["type"]) != `"`+capability+`"` || string(c["payload"]) != payload || string(c["scope"]) != `"session"` || string(c["allow_agent_fallback"]) != "true" {
+				t.Errorf("%s: capability sent: %v", capability, c)
+			}
+			fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false}`, version, time.Now().Add(time.Hour).Unix())
+		})
+		if _, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, capability, "upper-blue"); status != 0 {
+			t.Fatalf("%s: %d", capability, status)
+		}
+	}
+}
+
+// Whatever grant Nebartva matched is honored: agent or session scope,
+// standing or finite, however long. Operator overrides must take effect.
+func TestAuthorizeHonorsTheAuthoritysDecision(t *testing.T) {
+	body := []byte(`{}`)
+	hour := time.Now().Add(time.Hour).Unix()
+	beyondMax := time.Now().Unix() + MaxTTL + 3600
+	cases := []struct {
+		name, capability, scope string
+		expires                 *int64
+	}{
+		{"port session", CapPort, "session", &hour},
+		{"port agent fallback", CapPort, "agent", &hour},
+		{"port standing agent", CapPort, "agent", nil},
+		{"port beyond max", CapPort, "session", &beyondMax},
+		{"list standing agent", CapList, "agent", nil},
+		{"list session", CapList, "session", &hour},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			expires := "null"
+			if c.expires != nil {
+				expires = fmt.Sprint(*c.expires)
+			}
+			a := authorizer(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g","scope":%q,"expires_at":%s,"retry":false}`, version, c.scope, expires)
+			})
+			d, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, c.capability, "upper-blue")
+			if status != 0 || d.GrantID != "g" || (d.ExpiresAt == nil) != (c.expires == nil) || (c.expires != nil && d.ExpiresAt.Unix() != *c.expires) {
+				t.Fatalf("%+v %d", d, status)
+			}
+		})
 	}
 }
 
@@ -81,8 +139,10 @@ func TestAuthorizeFailClosed(t *testing.T) {
 		"denied":          {`{"version":"` + version + `","allowed":false,"reason":"no_grant","expires_at":null,"retry":false}`, 200, 403},
 		"authority error": {`oops`, 500, 503},
 		"unknown field":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"agent","expires_at":null,"retry":false,"x":1}`, 200, 503},
-		"standing device": {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"agent","expires_at":null,"retry":false}`, 200, 503},
-		"session scope":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"session","expires_at":9999999999,"retry":false}`, 200, 503},
+		"no grant id":     {`{"version":"` + version + `","allowed":true,"scope":"session","expires_at":null,"retry":false}`, 200, 503},
+		"no scope":        {`{"version":"` + version + `","allowed":true,"grant_id":"g","expires_at":null,"retry":false}`, 200, 503},
+		"unknown scope":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"world","expires_at":null,"retry":false}`, 200, 503},
+		"expired":         {fmt.Sprintf(`{"version":"%s","allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false}`, version, time.Now().Unix()-1), 200, 503},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -154,17 +214,21 @@ func TestValidation(t *testing.T) {
 		name, typ, payload, requested string
 		valid                         bool
 	}{
-		{"port 2h", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":7200}`, true},
-		{"port min", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":300}`, true},
-		{"port too short", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":299}`, false},
-		{"port too long", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":259201}`, false},
-		{"port standing", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":true}`, false},
-		{"unknown port", CapPort, `{"port":"side-panel"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
-		{"extra payload", CapPort, `{"port":"upper-blue","x":"y"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
-		{"session scope", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
+		{"port 2h", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`, true},
+		{"port min", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":300}`, true},
+		{"port max", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":259200}`, true},
+		{"port too short", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":299}`, false},
+		{"port too long", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":259201}`, false},
+		{"port standing", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":true}`, false},
+		{"port agent standing", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":true}`, false},
+		{"port fractional ttl", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":600.5}`, false},
+		{"unknown port", CapPort, `{"port":"side-panel"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
+		{"extra payload", CapPort, `{"port":"upper-blue","x":"y"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
+		{"port agent scope", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
 		{"list standing", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":true}`, true},
 		{"list finite", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, true},
 		{"list wrong resource", CapList, `{"resource":"x"}`, `{"scope":"agent","standing":true}`, false},
+		{"list session scope", CapList, `{"resource":"azima"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
 		{"unknown type", "usb.admin", `{}`, `{"scope":"agent","standing":true}`, false},
 	}
 	for _, c := range cases {
@@ -173,15 +237,23 @@ func TestValidation(t *testing.T) {
 			t.Errorf("%s: %v", c.name, out)
 		}
 	}
-	out := validate(t, a, fmt.Sprintf(base, CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":7200}`))
+	out := validate(t, a, fmt.Sprintf(base, CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`))
+	if req := out["requested_option"].(map[string]any); req["scope"] != "session" || req["standing"] != false || req["ttl_seconds"] != float64(7200) {
+		t.Fatalf("requested option must echo the session request: %v", req)
+	}
 	opts := out["approval_options"].([]any)
 	if len(opts) != 4 {
 		t.Fatalf("alternatives must exclude the requested option: %v", opts)
 	}
 	for _, o := range opts {
-		if o.(map[string]any)["standing"] != false {
-			t.Fatalf("port alternatives must be finite: %v", o)
+		if o.(map[string]any)["standing"] != false || o.(map[string]any)["scope"] != "session" {
+			t.Fatalf("port alternatives must be finite and session-scoped: %v", o)
 		}
+	}
+	list := validate(t, a, fmt.Sprintf(base, CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`))
+	listOpts := list["approval_options"].([]any)
+	if len(listOpts) != 1 || listOpts[0].(map[string]any)["scope"] != "agent" || listOpts[0].(map[string]any)["standing"] != true {
+		t.Fatalf("timed list request must still offer standing agent access: %v", listOpts)
 	}
 	display := out["display"].(map[string]any)
 	if display["title"] != "Use the upper-blue USB port" || !strings.Contains(display["summary"].(string), "anything plugged into it") || !strings.Contains(display["summary"].(string), "Plugged in now: Adafruit Metro ESP32-S3 (239a:8145)") {
