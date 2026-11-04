@@ -62,6 +62,11 @@ MCP endpoint: `POST /mcp`. Tools:
   everything plugged into the port while it lasts.
 - Each tool call asks Nebartva whether the calling session holds the grant,
   with agent fallback, and honors whichever grant Nebartva finds.
+- Azima passes the `Nebartva-Request` header (up to 32 KiB) to Nebartva
+  unchanged and takes the caller's agent ID only from the verified principal
+  in Nebartva's answer (`include_principal`). Relayed attestations from an MCP
+  gateway and issuer agent IDs such as `mcpgw.laptop`
+  therefore work; an answer without a valid principal fails with 503.
 - `release_port` ends the claim but never the grant.
 - A grant that is released, revoked, or expired ends the claim and drops the
   connection. Grants are checked every 5 seconds per claim. If Nebartva is

@@ -187,7 +187,8 @@ func (a *authority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Attestation string `json:"request_attestation"`
 		}
 		json.NewDecoder(r.Body).Decode(&in)
-		fmt.Fprintf(w, `{"version":"nebartva.request-authentication.v1","authenticated":true,"agent_id":%q,"expires_at":%d,"retry":false}`, agentOf(in.Attestation), now+60)
+		agent := agentOf(in.Attestation)
+		fmt.Fprintf(w, `{"version":"nebartva.request-authentication.v1","authenticated":true,"agent_id":%q,"expires_at":%d,"retry":false,"principal":{"agent_id":%q,"runtime_id":"vmtest","session_fingerprint":"fp-vmtest"}}`, agent, now+60, agent)
 	case r.URL.Path == "/v1/request-authorize":
 		var in struct {
 			Attestation string `json:"request_attestation"`
@@ -208,7 +209,7 @@ func (a *authority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if g.expires != 0 {
 					exp = fmt.Sprint(g.expires)
 				}
-				fmt.Fprintf(w, `{"version":"nebartva.request-authorization.v1","allowed":true,"grant_id":%q,"scope":%q,"expires_at":%s,"correlation_id":"c","retry":false}`, g.id, g.scope, exp)
+				fmt.Fprintf(w, `{"version":"nebartva.request-authorization.v1","allowed":true,"grant_id":%q,"scope":%q,"expires_at":%s,"correlation_id":"c","retry":false,"principal":{"agent_id":%q,"runtime_id":"vmtest","session_fingerprint":"fp-vmtest"}}`, g.id, g.scope, exp, agent)
 				return
 			}
 		}

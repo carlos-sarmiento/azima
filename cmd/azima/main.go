@@ -151,7 +151,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "azima", "version": version})
 	})
-	httpServer := &http.Server{Addr: cfg.Listen.HTTP, Handler: mux, ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
+	httpServer := newHTTPServer(cfg.Listen.HTTP, mux)
 	usbipLn, err := net.Listen("tcp", cfg.Listen.USBIP)
 	if err != nil {
 		return err
@@ -181,6 +181,12 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		err = nil
 	}
 	return err
+}
+
+// newHTTPServer keeps net/http's default 1 MiB header limit, so a relayed
+// Nebartva-Request attestation of 32 KiB or more fits.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
 }
 
 // debugGrants reports the debug listener's invented grants as active and

@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -74,7 +75,7 @@ func New(c Config) (*Authorizer, error) {
 		return nil, errors.New("invalid Nebartva timeout")
 	}
 	if c.MaxAttestationBytes == 0 {
-		c.MaxAttestationBytes = 16384
+		c.MaxAttestationBytes = 32768
 	}
 	if c.MaxAttestationBytes < 1 || c.MaxAttestationBytes > 65536 {
 		return nil, errors.New("invalid Nebartva attestation limit")
@@ -139,8 +140,25 @@ func ValidAgentID(id string) bool {
 	return id != "" && len(id) <= 128 && strings.TrimSpace(id) == id && !strings.ContainsAny(id, "\r\n")
 }
 
+var runtimeID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// principal is the identity Nebartva verified, returned because every check
+// sets include_principal. Azima never decodes the attestation for identity:
+// a relayed attestation from a relay such as an MCP gateway carries the principal
+// only inside the inbound attestation it nests.
+type principal struct {
+	AgentID            string `json:"agent_id"`
+	RuntimeID          string `json:"runtime_id"`
+	SessionFingerprint string `json:"session_fingerprint"`
+	RelayID            string `json:"relay_id,omitempty"`
+}
+
+func (p *principal) valid() bool {
+	return p != nil && ValidAgentID(p.AgentID) && runtimeID.MatchString(p.RuntimeID) && p.SessionFingerprint != "" && len(p.SessionFingerprint) <= 128 && (p.RelayID == "" || runtimeID.MatchString(p.RelayID))
+}
+
 // Authorize forwards the exact observed request plus the capability to the
-// authority. Identity claims are read only after the authority allows it.
+// authority and takes the caller's identity from the principal in its answer.
 func (a *Authorizer) Authorize(ctx context.Context, r *http.Request, body []byte, capability, port string) (Decision, int) {
 	if capability != CapList && capability != CapPort {
 		return Decision{}, http.StatusForbidden
@@ -200,33 +218,34 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 	}
 	now := a.now().Unix()
 	if identityOnly {
-		raw, status := a.post(ctx, "/v1/request-authenticate", map[string]any{"version": authnVer, "request_attestation": attestation, "observed_request": binding})
+		raw, status := a.post(ctx, "/v1/request-authenticate", map[string]any{"version": authnVer, "request_attestation": attestation, "include_principal": true, "observed_request": binding})
 		if status != 0 {
 			return Decision{}, status
 		}
 		var d struct {
-			Version       string `json:"version"`
-			Authenticated *bool  `json:"authenticated"`
-			AgentID       string `json:"agent_id"`
-			ExpiresAt     *int64 `json:"expires_at"`
-			Reason        string `json:"reason"`
-			Retry         *bool  `json:"retry"`
+			Version       string     `json:"version"`
+			Authenticated *bool      `json:"authenticated"`
+			AgentID       string     `json:"agent_id"`
+			ExpiresAt     *int64     `json:"expires_at"`
+			Reason        string     `json:"reason"`
+			Retry         *bool      `json:"retry"`
+			Principal     *principal `json:"principal"`
 		}
 		if decode(raw, &d) != nil || d.Version != authnVer || d.Authenticated == nil || d.Retry == nil || *d.Retry {
 			return Decision{}, http.StatusServiceUnavailable
 		}
 		if !*d.Authenticated {
-			if d.AgentID != "" || d.ExpiresAt != nil || d.Reason == "" || len(d.Reason) > 128 {
+			if d.AgentID != "" || d.ExpiresAt != nil || d.Reason == "" || len(d.Reason) > 128 || d.Principal != nil {
 				return Decision{}, http.StatusServiceUnavailable
 			}
 			return Decision{}, http.StatusUnauthorized
 		}
-		if !ValidAgentID(d.AgentID) || d.ExpiresAt == nil || *d.ExpiresAt <= now || d.Reason != "" {
+		if !ValidAgentID(d.AgentID) || d.ExpiresAt == nil || *d.ExpiresAt <= now || d.Reason != "" || !d.Principal.valid() || d.Principal.AgentID != d.AgentID {
 			return Decision{}, http.StatusServiceUnavailable
 		}
-		return Decision{AgentID: d.AgentID}, 0
+		return Decision{AgentID: d.Principal.AgentID}, 0
 	}
-	raw, status := a.post(ctx, "/v1/request-authorize", map[string]any{"version": version, "request_attestation": attestation, "observed_request": binding, "capability": map[string]any{"type": capability, "payload": payload, "scope": ScopeSession, "allow_agent_fallback": true}, "operation": operation})
+	raw, status := a.post(ctx, "/v1/request-authorize", map[string]any{"version": version, "request_attestation": attestation, "include_principal": true, "observed_request": binding, "capability": map[string]any{"type": capability, "payload": payload, "scope": ScopeSession, "allow_agent_fallback": true}, "operation": operation})
 	if status != 0 {
 		return Decision{}, status
 	}
@@ -239,6 +258,7 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 		Reason        string          `json:"reason"`
 		CorrelationID string          `json:"correlation_id"`
 		Retry         *bool           `json:"retry"`
+		Principal     *principal      `json:"principal"`
 	}
 	if decode(raw, &d) != nil || d.Version != version || d.Allowed == nil || d.Retry == nil || len(d.ExpiresAt) == 0 || len(d.CorrelationID) > 128 || len(d.GrantID) > 128 || len(d.Reason) > 128 {
 		return Decision{}, http.StatusServiceUnavailable
@@ -251,58 +271,20 @@ func (a *Authorizer) check(ctx context.Context, r *http.Request, body []byte, ca
 		return Decision{}, http.StatusServiceUnavailable
 	}
 	if !*d.Allowed {
-		if d.GrantID != "" || d.Reason == "" {
+		if d.GrantID != "" || d.Reason == "" || d.Principal != nil {
 			return Decision{}, http.StatusServiceUnavailable
 		}
 		return Decision{}, http.StatusForbidden
 	}
-	if d.GrantID == "" || d.Scope == "" || d.Reason != "" || *d.Retry || (expires != nil && *expires <= now) {
+	if d.GrantID == "" || d.Scope == "" || d.Reason != "" || *d.Retry || (expires != nil && *expires <= now) || !d.Principal.valid() {
 		return Decision{}, http.StatusServiceUnavailable
 	}
-	agentID, err := attestedAgent(attestation)
-	if err != nil {
-		return Decision{}, http.StatusUnauthorized
-	}
-	decision := Decision{AgentID: agentID, GrantID: d.GrantID}
+	decision := Decision{AgentID: d.Principal.AgentID, GrantID: d.GrantID}
 	if expires != nil {
 		t := time.Unix(*expires, 0)
 		decision.ExpiresAt = &t
 	}
 	return decision, 0
-}
-
-func attestedAgent(attestation string) (string, error) {
-	outer, err := claims(attestation)
-	if err != nil {
-		return "", err
-	}
-	assertion, _ := outer["assertion"].(string)
-	inner, err := claims(assertion)
-	if err != nil {
-		return "", err
-	}
-	id, _ := inner["agent_id"].(string)
-	if outer["version"] != "nebartva.request-attestation.v1" || outer["aud"] != ServiceID || inner["version"] != "nebartva.local-session.v1" || inner["aud"] != "nebartva-local-signer" || !ValidAgentID(id) {
-		return "", errors.New("invalid attestation claims")
-	}
-	return id, nil
-}
-
-func claims(token string) (map[string]any, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
-		return nil, errors.New("invalid assertion")
-	}
-	data, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, err
-	}
-	var result map[string]any
-	err = json.Unmarshal(data, &result)
-	if result == nil {
-		return nil, errors.New("invalid claims")
-	}
-	return result, err
 }
 
 // ErrUnreachable means the grant's state could not be confirmed either way.

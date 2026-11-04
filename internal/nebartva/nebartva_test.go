@@ -69,7 +69,7 @@ func TestAuthorizeDeviceKeepsGrant(t *testing.T) {
 		if r.URL.Path != "/v1/request-authorize" || r.Header.Get("Authorization") != "Bearer "+serviceToken || got != base64.RawURLEncoding.EncodeToString(digest[:]) {
 			t.Errorf("request contract mismatch: %s %v", r.URL.Path, capability)
 		}
-		fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g1","scope":"session","expires_at":%d,"retry":false}`, version, expires)
+		fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g1","scope":"session","expires_at":%d,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, version, expires)
 	})
 	d, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, CapPort, "upper-blue")
 	if status != 0 || d.AgentID != "alice" || d.GrantID != "g1" || d.ExpiresAt == nil || d.ExpiresAt.Unix() != expires {
@@ -87,7 +87,7 @@ func TestAuthorizeAsksForSessionWithAgentFallback(t *testing.T) {
 			if len(c) != 4 || string(c["type"]) != `"`+capability+`"` || string(c["payload"]) != payload || string(c["scope"]) != `"session"` || string(c["allow_agent_fallback"]) != "true" {
 				t.Errorf("%s: capability sent: %v", capability, c)
 			}
-			fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false}`, version, time.Now().Add(time.Hour).Unix())
+			fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, version, time.Now().Add(time.Hour).Unix())
 		})
 		if _, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, capability, "upper-blue"); status != 0 {
 			t.Fatalf("%s: %d", capability, status)
@@ -119,7 +119,7 @@ func TestAuthorizeHonorsTheAuthoritysDecision(t *testing.T) {
 				expires = fmt.Sprint(*c.expires)
 			}
 			a := authorizer(t, func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g","scope":%q,"expires_at":%s,"retry":false}`, version, c.scope, expires)
+				fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g","scope":%q,"expires_at":%s,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, version, c.scope, expires)
 			})
 			d, status := a.Authorize(t.Context(), mcpRequest("alice", body), body, c.capability, "upper-blue")
 			if status != 0 || d.GrantID != "g" || (d.ExpiresAt == nil) != (c.expires == nil) || (c.expires != nil && d.ExpiresAt.Unix() != *c.expires) {
@@ -138,12 +138,12 @@ func TestAuthorizeFailClosed(t *testing.T) {
 	}{
 		"denied":          {`{"version":"` + version + `","allowed":false,"reason":"no_grant","expires_at":null,"retry":false}`, 200, 403},
 		"authority error": {`oops`, 500, 503},
-		"unknown field":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"agent","expires_at":null,"retry":false,"x":1}`, 200, 503},
-		"no grant id":     {`{"version":"` + version + `","allowed":true,"scope":"session","expires_at":null,"retry":false}`, 200, 503},
-		"no scope":        {`{"version":"` + version + `","allowed":true,"grant_id":"g","expires_at":null,"retry":false}`, 200, 503},
-		"unknown scope":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"world","expires_at":null,"retry":false}`, 200, 503},
-		"expired":         {fmt.Sprintf(`{"version":"%s","allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false}`, version, time.Now().Unix()-1), 200, 503},
-		"retried allow":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"session","expires_at":null,"retry":true}`, 200, 503},
+		"unknown field":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"agent","expires_at":null,"retry":false,"x":1,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
+		"no grant id":     {`{"version":"` + version + `","allowed":true,"scope":"session","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
+		"no scope":        {`{"version":"` + version + `","allowed":true,"grant_id":"g","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
+		"unknown scope":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"world","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
+		"expired":         {fmt.Sprintf(`{"version":"%s","allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, version, time.Now().Unix()-1), 200, 503},
+		"retried allow":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"session","expires_at":null,"retry":true,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
