@@ -209,3 +209,49 @@ func TestServerDiscoverNeedsIdentityOnly(t *testing.T) {
 		t.Fatalf("ungranted tools/call: %d %s", code, body)
 	}
 }
+
+// A gateway lists Azima under its own dotted issuer identity with no
+// grant. Every listing answers on authentication alone through the real
+// Nebartva authorizer, and a tool call is still refused without the grant.
+func TestGatewayListsWithoutGrant(t *testing.T) {
+	grantCalls := 0
+	authority := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/request-authenticate":
+			w.Write([]byte(`{"version":"nebartva.request-authentication.v1","authenticated":true,"agent_id":"mcpgw.gateway","expires_at":4102444800,"retry":false,"principal":{"agent_id":"mcpgw.gateway","runtime_id":"mcpgw","session_fingerprint":"fp-gateway"}}`))
+		case "/v1/request-authorize":
+			grantCalls++
+			w.Write([]byte(`{"version":"nebartva.request-authorization.v1","allowed":false,"reason":"no_matching_grant","expires_at":null,"retry":false}`))
+		}
+	}))
+	defer authority.Close()
+	auth, err := nebartva.New(nebartva.Config{AuthorityURL: authority.URL, ServiceToken: strings.Repeat("s", 32), ValidationToken: strings.Repeat("v", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.SetHTTPClient(authority.Client())
+	s := server(t)
+	s.Auth = auth
+	post := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(body))
+		r.Header.Set("Nebartva-Request", "relayed-attestation")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	for _, method := range []string{"initialize", "ping", "tools/list", "prompts/list", "resources/list", "resources/templates/list"} {
+		w := post(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":{}}`)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"result"`) {
+			t.Fatalf("%s: %d %s", method, w.Code, w.Body)
+		}
+		if method == "tools/list" && !strings.Contains(w.Body.String(), `"list_ports"`) {
+			t.Fatalf("tools/list returned no tools: %s", w.Body)
+		}
+	}
+	if grantCalls != 0 {
+		t.Fatalf("listing consulted grants %d times", grantCalls)
+	}
+	if w := post(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_ports","arguments":{}}}`); w.Code != http.StatusForbidden || grantCalls != 1 {
+		t.Fatalf("call without a grant: %d %s", w.Code, w.Body)
+	}
+}

@@ -67,6 +67,11 @@ MCP endpoint: `POST /mcp`. Tools:
   in Nebartva's answer (`include_principal`). Relayed attestations from an MCP
   gateway and issuer agent IDs such as `mcpgw.laptop`
   therefore work; an answer without a valid principal fails with 503.
+- Listing needs only a verified identity, never a grant: `initialize`,
+  `ping`, `tools/list`, `prompts/list`, `resources/list`,
+  `resources/templates/list`, and the skill answer any caller Nebartva
+  authenticates, so a gateway can list Azima under its own identity
+  (`mcpgw.gateway`).
 - `release_port` ends the claim but never the grant.
 - A grant that is released, revoked, or expired ends the claim and drops the
   connection. Grants are checked every 5 seconds per claim. If Nebartva is

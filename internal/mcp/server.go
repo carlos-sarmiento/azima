@@ -127,7 +127,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// connect error, so it needs identity only. Azima does not implement it;
 	// the dispatcher answers method-not-found and clients fall back to
 	// initialize.
-	case "initialize", "server/discover", "tools/list", "skills/list", "resources/read", "ping", "notifications/initialized":
+	//
+	// Listing needs identity only, so a gateway can list Azima under
+	// its own identity without a grant.
+	case "initialize", "server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "skills/list", "resources/read", "ping", "notifications/initialized":
 		decision, status = s.Auth.AuthenticateIdentity(r.Context(), r, body)
 	case "tools/call":
 		cap, port, ok := "", "", false
@@ -178,6 +181,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result = map[string]any{"tools": s.tools()}
 	case "skills/list":
 		result = skillsList()
+	// Azima has no prompts and serves its skill through skills/list.
+	case "prompts/list":
+		result = map[string]any{"prompts": []any{}}
+	case "resources/list":
+		result = map[string]any{"resources": []any{}}
+	case "resources/templates/list":
+		result = map[string]any{"resourceTemplates": []any{}}
 	case "resources/read":
 		var p struct {
 			URI string `json:"uri"`
