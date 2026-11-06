@@ -183,13 +183,10 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 }
 
 // registerNebartvaCallbacks serves Nebartva's grant validation callback and
-// revocation push at the standard well-known paths and at the original
-// /nebartva/ paths, which stay until Nebartva's registration moves.
+// revocation push at the standard well-known paths.
 func registerNebartvaCallbacks(mux *http.ServeMux, validate, revocations http.Handler) {
-	for _, prefix := range []string{"/.well-known/nebartva", "/nebartva"} {
-		mux.Handle("POST "+prefix+"/validate", validate)
-		mux.Handle("POST "+prefix+"/revocations", revocations)
-	}
+	mux.Handle("POST /.well-known/nebartva/validate", validate)
+	mux.Handle("POST /.well-known/nebartva/revocations", revocations)
 }
 
 // newHTTPServer keeps net/http's default 1 MiB header limit, so a relayed

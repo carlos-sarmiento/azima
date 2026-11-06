@@ -689,7 +689,7 @@ usb:
 	tool("alice", "attach_port", dev)
 	waitFor(15*time.Second, func() bool { return guestTTY() != "" })
 	auth.revoke(g2) // Nebartva revokes, then pushes
-	req, _ := http.NewRequest("POST", "https://azima.test:8443/nebartva/revocations", strings.NewReader(fmt.Sprintf(`{"grant_id":%q,"revoked_at":%d,"reason":"released_by_agent"}`, g2, time.Now().Unix())))
+	req, _ := http.NewRequest("POST", "https://azima.test:8443/.well-known/nebartva/revocations", strings.NewReader(fmt.Sprintf(`{"grant_id":%q,"revoked_at":%d,"reason":"released_by_agent"}`, g2, time.Now().Unix())))
 	req.Header.Set("Authorization", "Bearer "+validationToken)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)

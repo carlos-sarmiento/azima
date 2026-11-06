@@ -95,10 +95,8 @@ workflow for agents.
 | `GET /health`                            | monitoring                |
 
 Both Nebartva callbacks take the validation token as
-`Authorization: Bearer`. The original `POST /nebartva/validate` and
-`POST /nebartva/revocations` paths serve the same handlers until Nebartva's
-registration moves to the well-known paths. A revocation push's `revoked_at`
-may be unix seconds or an RFC 3339 timestamp.
+`Authorization: Bearer`. A revocation push's `revoked_at` may be unix seconds
+or an RFC 3339 timestamp.
 
 The USB/IP listener is separate (`listen.usbip`).
 

@@ -199,7 +199,7 @@ func TestGrantActive(t *testing.T) {
 
 func validate(t *testing.T, a *Authorizer, body string) map[string]any {
 	t.Helper()
-	r := httptest.NewRequest("POST", "/nebartva/validate", strings.NewReader(body))
+	r := httptest.NewRequest("POST", "/.well-known/nebartva/validate", strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+validationToken)
 	w := httptest.NewRecorder()
 	a.ValidateHandler(func(id string) (string, bool) { return "Adafruit Metro ESP32-S3 (239a:8145)", id == "upper-blue" })(w, r)
@@ -260,7 +260,7 @@ func TestValidation(t *testing.T) {
 	if display["title"] != "Use the upper-blue USB port" || !strings.Contains(display["summary"].(string), "anything plugged into it") || !strings.Contains(display["summary"].(string), "Plugged in now: Adafruit Metro ESP32-S3 (239a:8145)") {
 		t.Fatalf("approval text must describe the port: %v", display)
 	}
-	r := httptest.NewRequest("POST", "/nebartva/validate", strings.NewReader(`{}`))
+	r := httptest.NewRequest("POST", "/.well-known/nebartva/validate", strings.NewReader(`{}`))
 	r.Header.Set("Authorization", "Bearer wrong")
 	w := httptest.NewRecorder()
 	a.ValidateHandler(nil)(w, r)
@@ -273,14 +273,14 @@ func TestRevocationHandler(t *testing.T) {
 	a, _ := New(Config{AuthorityURL: "https://nebartva.test", ServiceToken: serviceToken, ValidationToken: validationToken})
 	var got string
 	h := a.RevocationHandler(func(id string) { got = id })
-	r := httptest.NewRequest("POST", "/nebartva/revocations", strings.NewReader(`{"grant_id":"g1","revoked_at":1,"reason":"released_by_agent"}`))
+	r := httptest.NewRequest("POST", "/.well-known/nebartva/revocations", strings.NewReader(`{"grant_id":"g1","revoked_at":1,"reason":"released_by_agent"}`))
 	r.Header.Set("Authorization", "Bearer "+validationToken)
 	w := httptest.NewRecorder()
 	h(w, r)
 	if w.Code != 204 || got != "g1" {
 		t.Fatalf("%d %q", w.Code, got)
 	}
-	r = httptest.NewRequest("POST", "/nebartva/revocations", strings.NewReader(`{"grant_id":"g2","revoked_at":1}`))
+	r = httptest.NewRequest("POST", "/.well-known/nebartva/revocations", strings.NewReader(`{"grant_id":"g2","revoked_at":1}`))
 	w = httptest.NewRecorder()
 	h(w, r)
 	if w.Code != 401 || got != "g1" {
