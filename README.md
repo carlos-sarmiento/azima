@@ -93,10 +93,15 @@ workflow for agents.
 | `POST /.well-known/nebartva/validate`    | Nebartva grant validation |
 | `POST /.well-known/nebartva/revocations` | Nebartva revocation push  |
 | `GET /health`                            | monitoring                |
+| `GET /.well-known/openapi.json`          | anyone (no credentials)   |
 
 Both Nebartva callbacks take the validation token as
 `Authorization: Bearer`. A revocation push's `revoked_at` may be unix seconds
 or an RFC 3339 timestamp.
+
+`GET /.well-known/openapi.json` serves the OpenAPI document for these
+endpoints (`cmd/azima/openapi.json`); a test fails when a route is missing
+from it.
 
 The USB/IP listener is separate (`listen.usbip`).
 

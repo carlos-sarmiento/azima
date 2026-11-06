@@ -1,0 +1,153 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Azima host API",
+    "version": "1",
+    "description": "HTTP API of the Azima USB host: the MCP endpoint, the workbench state feed, Nebartva's grant callbacks, the health probe, and this document. USB/IP device connections use a separate TCP listener and are not HTTP."
+  },
+  "paths": {
+    "/mcp": {
+      "post": {
+        "operationId": "mcp",
+        "summary": "MCP JSON-RPC endpoint",
+        "description": "Accepts one JSON-RPC 2.0 message per request. Calls are authenticated by a relayed Nebartva-Request attestation; tool calls that use a port also need a Nebartva grant.",
+        "parameters": [
+          {
+            "name": "Nebartva-Request",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string" },
+            "description": "Nebartva request attestation relayed by the caller's gateway."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": {} }
+        },
+        "responses": {
+          "200": { "description": "JSON-RPC response.", "content": { "application/json": {} } },
+          "202": { "description": "Notification accepted." },
+          "401": { "description": "Missing or invalid Nebartva attestation." },
+          "403": { "description": "Unsupported request, or a Nebartva grant is required." },
+          "413": { "description": "Request body too large." }
+        }
+      }
+    },
+    "/v1/workbench/state": {
+      "get": {
+        "operationId": "getWorkbenchState",
+        "summary": "Read the calling workbench's claimed ports",
+        "description": "Used by azima guest. With since, waits up to 25 seconds for the state to move past that version.",
+        "security": [{ "workbenchToken": [] }],
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 0 },
+            "description": "Last state version seen; the call waits for a newer one."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current state for the workbench.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "version": { "type": "integer" },
+                    "agent_id": { "type": "string" },
+                    "attachments": { "type": "array" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "Invalid since value." },
+          "401": { "description": "Missing or unknown workbench token." }
+        }
+      }
+    },
+    "/.well-known/nebartva/validate": {
+      "post": {
+        "operationId": "nebartvaValidate",
+        "summary": "Nebartva grant validation callback",
+        "security": [{ "nebartvaCallback": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": {} }
+        },
+        "responses": {
+          "200": { "description": "Validation result.", "content": { "application/json": {} } },
+          "400": { "description": "Unreadable request." },
+          "401": { "description": "Missing or invalid validation credential." }
+        }
+      }
+    },
+    "/.well-known/nebartva/revocations": {
+      "post": {
+        "operationId": "nebartvaRevocations",
+        "summary": "Nebartva grant revocation push",
+        "security": [{ "nebartvaCallback": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": {} }
+        },
+        "responses": {
+          "204": { "description": "Revocation applied." },
+          "400": { "description": "Invalid revocation." },
+          "401": { "description": "Missing or invalid validation credential." }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Health probe",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The host is serving.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": { "type": "string" },
+                    "service": { "type": "string" },
+                    "version": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/.well-known/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPI",
+        "summary": "This OpenAPI document",
+        "security": [],
+        "responses": {
+          "200": { "description": "OpenAPI document.", "content": { "application/json": {} } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "workbenchToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Per-workbench token."
+      },
+      "nebartvaCallback": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Nebartva validation callback credential."
+      }
+    }
+  }
+}

@@ -127,28 +127,26 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	go watchInventory(ctx, inventory, manager, log)
 	go manager.Run(ctx)
 
-	mux := http.NewServeMux()
-	mux.Handle("POST /mcp", &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log})
-	mux.Handle("GET /v1/workbench/state", hostapi.StateHandler(workbenches, manager))
-	registerNebartvaCallbacks(mux, auth.ValidateHandler(func(port string) (string, bool) {
-		if _, ok := cfg.USB.Ports[port]; !ok {
-			return "", false
-		}
-		var plugged []string
-		for _, d := range inventory.Devices() {
-			if d.Port == port {
-				plugged = append(plugged, d.Label())
+	mux := newHostMux(hostHandlers{
+		MCP:   &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log},
+		State: hostapi.StateHandler(workbenches, manager),
+		Validate: auth.ValidateHandler(func(port string) (string, bool) {
+			if _, ok := cfg.USB.Ports[port]; !ok {
+				return "", false
 			}
-		}
-		if len(plugged) == 0 {
-			return "nothing", true
-		}
-		sort.Strings(plugged)
-		return strings.Join(plugged, "; "), true
-	}), auth.RevocationHandler(manager.Revoked))
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "azima", "version": version})
+			var plugged []string
+			for _, d := range inventory.Devices() {
+				if d.Port == port {
+					plugged = append(plugged, d.Label())
+				}
+			}
+			if len(plugged) == 0 {
+				return "nothing", true
+			}
+			sort.Strings(plugged)
+			return strings.Join(plugged, "; "), true
+		}),
+		Revocations: auth.RevocationHandler(manager.Revoked),
 	})
 	httpServer := newHTTPServer(cfg.Listen.HTTP, mux)
 	usbipLn, err := net.Listen("tcp", cfg.Listen.USBIP)
@@ -180,13 +178,6 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		err = nil
 	}
 	return err
-}
-
-// registerNebartvaCallbacks serves Nebartva's grant validation callback and
-// revocation push at the standard well-known paths.
-func registerNebartvaCallbacks(mux *http.ServeMux, validate, revocations http.Handler) {
-	mux.Handle("POST /.well-known/nebartva/validate", validate)
-	mux.Handle("POST /.well-known/nebartva/revocations", revocations)
 }
 
 // newHTTPServer keeps net/http's default 1 MiB header limit, so a relayed

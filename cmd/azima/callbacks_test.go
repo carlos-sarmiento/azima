@@ -19,10 +19,10 @@ func TestNebartvaCallbackRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var revoked []string
-	mux := http.NewServeMux()
-	registerNebartvaCallbacks(mux,
-		auth.ValidateHandler(func(port string) (string, bool) { return "nothing", port == "upper-blue" }),
-		auth.RevocationHandler(func(id string) { revoked = append(revoked, id) }))
+	mux := newHostMux(hostHandlers{
+		Validate:    auth.ValidateHandler(func(port string) (string, bool) { return "nothing", port == "upper-blue" }),
+		Revocations: auth.RevocationHandler(func(id string) { revoked = append(revoked, id) }),
+	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
