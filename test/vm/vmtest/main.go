@@ -526,7 +526,7 @@ nebartva:
   service_token: %s
   validation_token: %s
 workbenches:
-  - {agent_id: alice, token_sha256: %s}
+  - {agent_id: alice, token_sha256: "sha256:%s"}
 usb:
   ports:
     %s: [%q]

@@ -22,14 +22,6 @@ import (
 	"github.com/carlos-sarmiento/azima/internal/usbip"
 )
 
-type Duration struct{ time.Duration }
-
-func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
-	v, err := time.ParseDuration(n.Value)
-	d.Duration = v
-	return err
-}
-
 type Host struct {
 	Listen struct {
 		HTTP  string `yaml:"http"`
@@ -37,10 +29,10 @@ type Host struct {
 	} `yaml:"listen"`
 	StateDir string `yaml:"state_dir"`
 	Nebartva struct {
-		AuthorityURL    string   `yaml:"authority_url"`
-		ServiceToken    string   `yaml:"service_token"`
-		ValidationToken string   `yaml:"validation_token"`
-		Timeout         Duration `yaml:"timeout"`
+		AuthorityURL    string  `yaml:"authority_url"`
+		ServiceToken    string  `yaml:"service_token"`
+		ValidationToken string  `yaml:"validation_token"`
+		TimeoutSeconds  float64 `yaml:"timeout_seconds"`
 	} `yaml:"nebartva"`
 	Workbenches []struct {
 		AgentID     string `yaml:"agent_id"`
@@ -57,13 +49,22 @@ type Host struct {
 
 var portName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
+// digestPrefix marks a token digest (sha256:<hex>).
+const digestPrefix = "sha256:"
+
 // WorkbenchTokens maps sha256(token) hex to agent ID.
 func (h Host) WorkbenchTokens() map[string]string {
 	out := map[string]string{}
 	for _, w := range h.Workbenches {
-		out[strings.ToLower(w.TokenSHA256)] = w.AgentID
+		out[strings.ToLower(strings.TrimPrefix(w.TokenSHA256, digestPrefix))] = w.AgentID
 	}
 	return out
+}
+
+// NebartvaTimeout is the authority request timeout; zero means the client
+// default.
+func (h Host) NebartvaTimeout() time.Duration {
+	return time.Duration(h.Nebartva.TimeoutSeconds * float64(time.Second))
 }
 
 func (h *Host) validate() error {
@@ -73,11 +74,15 @@ func (h *Host) validate() error {
 	if h.Nebartva.AuthorityURL == "" || h.Nebartva.ServiceToken == "" || h.Nebartva.ValidationToken == "" {
 		return errors.New("nebartva authority_url, service_token, and validation_token are required")
 	}
+	if t := h.Nebartva.TimeoutSeconds; t < 0 || t > 30 {
+		return errors.New("nebartva.timeout_seconds must be between 0 and 30")
+	}
 	seen := map[string]bool{}
 	for _, w := range h.Workbenches {
-		b, err := hex.DecodeString(w.TokenSHA256)
-		if w.AgentID == "" || err != nil || len(b) != sha256.Size || seen[w.AgentID] {
-			return fmt.Errorf("workbench %q: agent_id must be unique and token_sha256 a SHA-256 hex digest", w.AgentID)
+		digest, prefixed := strings.CutPrefix(w.TokenSHA256, digestPrefix)
+		b, err := hex.DecodeString(digest)
+		if w.AgentID == "" || !prefixed || err != nil || len(b) != sha256.Size || seen[w.AgentID] {
+			return fmt.Errorf("workbench %q: agent_id must be unique and token_sha256 a sha256:<hex> digest", w.AgentID)
 		}
 		seen[w.AgentID] = true
 	}

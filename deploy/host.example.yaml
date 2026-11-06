@@ -9,7 +9,7 @@ nebartva:
   validation_token: <secret>
 workbenches:
   - agent_id: alice
-    token_sha256: <sha256 hex of alice's workbench token>
+    token_sha256: sha256:<hex of alice's workbench token>
 usb:
   deny: []   # extra "vid:pid" or bus IDs that must never be lent
   # Verified seven-port hub mapping; the hub stays in the Pi's lower-blue

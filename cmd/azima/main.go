@@ -102,7 +102,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	if _, err := inventory.Refresh(); err != nil {
 		return fmt.Errorf("usb inventory: %w", err)
 	}
-	auth, err := nebartva.New(nebartva.Config{AuthorityURL: cfg.Nebartva.AuthorityURL, ServiceToken: cfg.Nebartva.ServiceToken, ValidationToken: cfg.Nebartva.ValidationToken, Timeout: cfg.Nebartva.Timeout.Duration})
+	auth, err := nebartva.New(nebartva.Config{AuthorityURL: cfg.Nebartva.AuthorityURL, ServiceToken: cfg.Nebartva.ServiceToken, ValidationToken: cfg.Nebartva.ValidationToken, Timeout: cfg.NebartvaTimeout()})
 	if err != nil {
 		return err
 	}
