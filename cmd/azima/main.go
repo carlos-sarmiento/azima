@@ -130,7 +130,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	mux := http.NewServeMux()
 	mux.Handle("POST /mcp", &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log})
 	mux.Handle("GET /v1/workbench/state", hostapi.StateHandler(workbenches, manager))
-	mux.Handle("POST /nebartva/validate", auth.ValidateHandler(func(port string) (string, bool) {
+	registerNebartvaCallbacks(mux, auth.ValidateHandler(func(port string) (string, bool) {
 		if _, ok := cfg.USB.Ports[port]; !ok {
 			return "", false
 		}
@@ -145,8 +145,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		}
 		sort.Strings(plugged)
 		return strings.Join(plugged, "; "), true
-	}))
-	mux.Handle("POST /nebartva/revocations", auth.RevocationHandler(manager.Revoked))
+	}), auth.RevocationHandler(manager.Revoked))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "azima", "version": version})
@@ -181,6 +180,16 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		err = nil
 	}
 	return err
+}
+
+// registerNebartvaCallbacks serves Nebartva's grant validation callback and
+// revocation push at the standard well-known paths and at the original
+// /nebartva/ paths, which stay until Nebartva's registration moves.
+func registerNebartvaCallbacks(mux *http.ServeMux, validate, revocations http.Handler) {
+	for _, prefix := range []string{"/.well-known/nebartva", "/nebartva"} {
+		mux.Handle("POST "+prefix+"/validate", validate)
+		mux.Handle("POST "+prefix+"/revocations", revocations)
+	}
 }
 
 // newHTTPServer keeps net/http's default 1 MiB header limit, so a relayed

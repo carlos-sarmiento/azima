@@ -427,6 +427,8 @@ func (a *Authorizer) ValidateHandler(lookup PortLookup) http.HandlerFunc {
 
 // RevocationHandler receives Nebartva's push when a grant owned by this
 // service is revoked. The push only speeds up what grant checks guarantee.
+// revoked_at may be unix seconds or an RFC 3339 timestamp; it is checked but
+// not used.
 func (a *Authorizer) RevocationHandler(revoked func(grantID string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !a.callbackAuthorized(r) {
@@ -435,15 +437,33 @@ func (a *Authorizer) RevocationHandler(revoked func(grantID string)) http.Handle
 		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
 		var input struct {
-			GrantID   string `json:"grant_id"`
-			RevokedAt int64  `json:"revoked_at"`
-			Reason    string `json:"reason"`
+			GrantID   string          `json:"grant_id"`
+			RevokedAt json.RawMessage `json:"revoked_at"`
+			Reason    string          `json:"reason"`
 		}
-		if err != nil || decode(raw, &input) != nil || input.GrantID == "" || len(input.GrantID) > 128 {
+		if err != nil || decode(raw, &input) != nil || input.GrantID == "" || len(input.GrantID) > 128 || !validRevokedAt(input.RevokedAt) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
 		revoked(input.GrantID)
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// validRevokedAt accepts an absent or null revoked_at, unix seconds, or an RFC
+// 3339 timestamp.
+func validRevokedAt(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var seconds *int64
+	if json.Unmarshal(raw, &seconds) == nil {
+		return true
+	}
+	var stamp string
+	if json.Unmarshal(raw, &stamp) != nil {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339, stamp)
+	return err == nil
 }
