@@ -29,10 +29,11 @@ type Host struct {
 	} `yaml:"listen"`
 	StateDir string `yaml:"state_dir"`
 	Nebartva struct {
-		AuthorityURL    string  `yaml:"authority_url"`
-		ServiceToken    string  `yaml:"service_token"`
-		ValidationToken string  `yaml:"validation_token"`
-		TimeoutSeconds  float64 `yaml:"timeout_seconds"`
+		AuthorityURL    string `yaml:"authority_url"`
+		ServiceToken    string `yaml:"service_token"`
+		ValidationToken string `yaml:"validation_token"`
+		// Timeout is a unit-string duration such as 4s, above 0s and at most 30s.
+		Timeout *Duration `yaml:"timeout"`
 	} `yaml:"nebartva"`
 	Workbenches []struct {
 		AgentID     string `yaml:"agent_id"`
@@ -61,10 +62,13 @@ func (h Host) WorkbenchTokens() map[string]string {
 	return out
 }
 
-// NebartvaTimeout is the authority request timeout; zero means the client
-// default.
+// NebartvaTimeout is the authority request timeout; zero (nebartva.timeout
+// omitted) means the client default of 4s.
 func (h Host) NebartvaTimeout() time.Duration {
-	return time.Duration(h.Nebartva.TimeoutSeconds * float64(time.Second))
+	if h.Nebartva.Timeout == nil {
+		return 0
+	}
+	return time.Duration(*h.Nebartva.Timeout)
 }
 
 func (h *Host) validate() error {
@@ -74,8 +78,8 @@ func (h *Host) validate() error {
 	if h.Nebartva.AuthorityURL == "" || h.Nebartva.ServiceToken == "" || h.Nebartva.ValidationToken == "" {
 		return errors.New("nebartva authority_url, service_token, and validation_token are required")
 	}
-	if t := h.Nebartva.TimeoutSeconds; t < 0 || t > 30 {
-		return errors.New("nebartva.timeout_seconds must be between 0 and 30")
+	if t := h.Nebartva.Timeout; t != nil && (*t <= 0 || time.Duration(*t) > 30*time.Second) {
+		return errors.New("nebartva.timeout must be above 0s and at most 30s; omit it for the 4s default")
 	}
 	seen := map[string]bool{}
 	for _, w := range h.Workbenches {
