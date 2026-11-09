@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,14 +32,20 @@ func TestHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.NebartvaTimeout().Seconds() != 4 || h.WorkbenchTokens()["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] != "alice" || len(h.USB.Ports["upper-blue"]) != 2 {
+	if h.Nebartva.Timeout.Seconds() != 4 || h.Nebartva.ServiceID != "azima" || h.WorkbenchTokens()["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"] != "alice" || len(h.USB.Ports["upper-blue"]) != 2 {
 		t.Fatalf("%+v", h)
 	}
-	if h, err := ParseHost([]byte(strings.Replace(host, "timeout: 4s", "timeout: 1500ms", 1))); err != nil || h.NebartvaTimeout() != 1500*time.Millisecond {
+	if h, err := ParseHost([]byte(strings.Replace(host, "timeout: 4s", "timeout: 1500ms", 1))); err != nil || h.Nebartva.Timeout != 1500*time.Millisecond {
 		t.Fatal("1500ms rejected", err)
 	}
-	if h, err := ParseHost([]byte(strings.Replace(host, "  timeout: 4s\n", "", 1))); err != nil || h.NebartvaTimeout() != 0 {
-		t.Fatal("omitted timeout must select the client default", err)
+	if h, err := ParseHost([]byte(strings.Replace(host, "  timeout: 4s\n", "", 1))); err != nil || h.Nebartva.Timeout != 5*time.Second {
+		t.Fatal("omitted timeout must select the package default of 5s", err)
+	}
+	if h, err := ParseHost([]byte(strings.Replace(host, "  timeout: 4s\n", "  timeout: 4s\n  service_id: azima\n", 1))); err != nil || h.Nebartva.ServiceID != "azima" {
+		t.Fatal("explicit service_id rejected", err)
+	}
+	if s := fmt.Sprintf("%+v %#v", h, h); strings.Contains(s, "sssssssss") || strings.Contains(s, "vvvvvvvvv") {
+		t.Fatal("tokens leak through formatting")
 	}
 	for name, doc := range map[string]string{
 		"unknown field": host + "extra: 1\n",
@@ -49,6 +56,10 @@ func TestHost(t *testing.T) {
 		"bare timeout":  strings.Replace(host, "timeout: 4s", "timeout: 4", 1),
 		"compound":      strings.Replace(host, "timeout: 4s", "timeout: 1s500ms", 1),
 		"zero timeout":  strings.Replace(host, "timeout: 4s", "timeout: 0s", 1),
+		"other service": strings.Replace(host, "timeout: 4s", "timeout: 4s\n  service_id: Azima", 1),
+		"same tokens":   strings.Replace(host, "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv", "sssssssssssssssssssssssssssssssss", 1),
+		"short token":   strings.Replace(host, "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv", "vvvv", 1),
+		"no nebartva":   strings.Replace(host, "nebartva:", "nebartva_old:", 1),
 		"long timeout":  strings.Replace(host, "timeout: 4s", "timeout: 31s", 1),
 		"duplicate":     strings.Replace(host, "usb:", "  - agent_id: alice\n    token_sha256: sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08\nusb:", 1),
 		"no ports":      host[:strings.Index(host, "  ports:")],

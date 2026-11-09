@@ -10,7 +10,12 @@ FROM --platform=$BUILDPLATFORM golang:alpine AS build
 ARG TARGETOS TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+# The private Nebartva resource module comes only from the checksum-verified
+# file proxy CI prepares, mounted as the named
+# build context private-go-proxy; public modules still come from the Go proxy.
+RUN --mount=type=bind,from=private-go-proxy,target=/private-go-proxy \
+    GOFLAGS=-mod=readonly GONOPROXY=none GOPRIVATE= \
+    GOPROXY=file:///private-go-proxy,https://proxy.golang.org go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 COPY VERSION ./

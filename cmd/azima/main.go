@@ -24,6 +24,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlos-sarmiento/nebartva/go/nebartvaresource"
+
 	"github.com/carlos-sarmiento/azima/internal/claims"
 	"github.com/carlos-sarmiento/azima/internal/config"
 	"github.com/carlos-sarmiento/azima/internal/guest"
@@ -102,10 +104,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	if _, err := inventory.Refresh(); err != nil {
 		return fmt.Errorf("usb inventory: %w", err)
 	}
-	auth, err := nebartva.New(nebartva.Config{AuthorityURL: cfg.Nebartva.AuthorityURL, ServiceToken: cfg.Nebartva.ServiceToken, ValidationToken: cfg.Nebartva.ValidationToken, Timeout: cfg.NebartvaTimeout()})
-	if err != nil {
-		return err
-	}
+	auth := nebartva.New(cfg.Nebartva.Config)
 	// AZIMA_DEBUG_LISTEN adds a loopback-only MCP endpoint that skips Nebartva
 	// for hands-on testing (reach it with docker exec). The public endpoint
 	// keeps requiring Nebartva either way.
@@ -130,7 +129,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	mux := newHostMux(hostHandlers{
 		MCP:   &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log},
 		State: hostapi.StateHandler(workbenches, manager),
-		Validate: auth.ValidateHandler(func(port string) (string, bool) {
+		Validate: nebartvaresource.ValidationHandler(cfg.Nebartva.Config, nebartva.ValidationPolicy(func(port string) (string, bool) {
 			if _, ok := cfg.USB.Ports[port]; !ok {
 				return "", false
 			}
@@ -145,8 +144,8 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 			}
 			sort.Strings(plugged)
 			return strings.Join(plugged, "; "), true
-		}),
-		Revocations: auth.RevocationHandler(manager.Revoked),
+		})),
+		Revocations: nebartvaresource.RevocationHandler(cfg.Nebartva.Config, nebartva.RevocationHook(manager.Revoked)),
 	})
 	httpServer := newHTTPServer(cfg.Listen.HTTP, mux)
 	usbipLn, err := net.Listen("tcp", cfg.Listen.USBIP)

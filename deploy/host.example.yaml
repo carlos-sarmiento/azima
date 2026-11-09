@@ -5,6 +5,7 @@ listen:
 state_dir: /var/lib/azima
 nebartva:
   authority_url: https://nebartva.example.com
+  service_id: azima
   service_token: <secret>
   validation_token: <secret>
 workbenches:

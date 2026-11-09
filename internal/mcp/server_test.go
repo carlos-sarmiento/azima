@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlos-sarmiento/nebartva/go/nebartvaresource"
+
 	"github.com/carlos-sarmiento/azima/internal/claims"
 	"github.com/carlos-sarmiento/azima/internal/hostusb"
 	"github.com/carlos-sarmiento/azima/internal/nebartva"
@@ -225,11 +227,11 @@ func TestGatewayListsWithoutGrant(t *testing.T) {
 		}
 	}))
 	defer authority.Close()
-	auth, err := nebartva.New(nebartva.Config{AuthorityURL: authority.URL, ServiceToken: strings.Repeat("s", 32), ValidationToken: strings.Repeat("v", 32)})
+	config, err := nebartvaresource.LoadConfig(map[string]any{"authority_url": authority.URL, "service_id": "azima", "service_token": strings.Repeat("s", 32), "validation_token": strings.Repeat("v", 32)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth.SetHTTPClient(authority.Client())
+	auth := nebartva.New(config, nebartvaresource.WithTransport(authority.Client().Transport))
 	s := server(t)
 	s.Auth = auth
 	post := func(body string) *httptest.ResponseRecorder {

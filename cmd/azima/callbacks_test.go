@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carlos-sarmiento/nebartva/go/nebartvaresource"
+
 	"github.com/carlos-sarmiento/azima/internal/nebartva"
 )
 
@@ -14,14 +16,14 @@ import (
 // well-known paths; the retired /nebartva/ paths no longer reach them.
 func TestNebartvaCallbackRoutes(t *testing.T) {
 	validationToken := strings.Repeat("v", 32)
-	auth, err := nebartva.New(nebartva.Config{AuthorityURL: "https://nebartva.test", ServiceToken: strings.Repeat("s", 32), ValidationToken: validationToken})
+	config, err := nebartvaresource.LoadConfig(map[string]any{"authority_url": "https://nebartva.test", "service_id": "azima", "service_token": strings.Repeat("s", 32), "validation_token": validationToken})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var revoked []string
 	mux := newHostMux(hostHandlers{
-		Validate:    auth.ValidateHandler(func(port string) (string, bool) { return "nothing", port == "upper-blue" }),
-		Revocations: auth.RevocationHandler(func(id string) { revoked = append(revoked, id) }),
+		Validate:    nebartvaresource.ValidationHandler(config, nebartva.ValidationPolicy(func(port string) (string, bool) { return "nothing", port == "upper-blue" })),
+		Revocations: nebartvaresource.RevocationHandler(config, nebartva.RevocationHook(func(id string) { revoked = append(revoked, id) })),
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()

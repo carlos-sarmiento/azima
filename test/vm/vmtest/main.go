@@ -195,16 +195,16 @@ func (a *authority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Capability  struct {
 				Type    string            `json:"type"`
 				Payload map[string]string `json:"payload"`
-				Scope   string            `json:"scope"`
-				// Nebartva falls back to an agent grant when the session has none.
-				AllowAgentFallback bool `json:"allow_agent_fallback"`
+				// Azima always asks by session; Nebartva's agent grants also
+				// cover a session ask.
+				Scope string `json:"scope"`
 			} `json:"capability"`
 		}
 		json.NewDecoder(r.Body).Decode(&in)
 		agent := agentOf(in.Attestation)
 		payload, _ := json.Marshal(in.Capability.Payload)
 		for _, g := range a.grants {
-			if g.agent == agent && g.typ == in.Capability.Type && g.payload == string(payload) && (g.scope == in.Capability.Scope || (g.scope == "agent" && in.Capability.AllowAgentFallback)) && !g.revoked && (g.expires == 0 || g.expires > now) {
+			if g.agent == agent && g.typ == in.Capability.Type && g.payload == string(payload) && in.Capability.Scope == "session" && (g.scope == "session" || g.scope == "agent") && !g.revoked && (g.expires == 0 || g.expires > now) {
 				exp := "null"
 				if g.expires != 0 {
 					exp = fmt.Sprint(g.expires)
@@ -523,6 +523,7 @@ func main() {
 state_dir: %s/state
 nebartva:
   authority_url: https://nebartva.test:9443
+  service_id: azima
   service_token: %s
   validation_token: %s
 workbenches:

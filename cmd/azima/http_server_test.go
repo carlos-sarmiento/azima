@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carlos-sarmiento/nebartva/go/nebartvaresource"
+
 	"github.com/carlos-sarmiento/azima/internal/nebartva"
 )
 
@@ -27,11 +29,11 @@ func TestHTTPServerPassesLargeAttestationToNebartva(t *testing.T) {
 		fmt.Fprint(w, `{"version":"nebartva.request-authentication.v1","authenticated":true,"agent_id":"mcpgw.laptop","expires_at":4102444800,"retry":false,"principal":{"agent_id":"mcpgw.laptop","runtime_id":"mcpgw","session_fingerprint":"fp-1","relay_id":"mcpgw"}}`)
 	}))
 	defer authority.Close()
-	auth, err := nebartva.New(nebartva.Config{AuthorityURL: authority.URL, ServiceToken: strings.Repeat("s", 32), ValidationToken: strings.Repeat("v", 32)})
+	config, err := nebartvaresource.LoadConfig(map[string]any{"authority_url": authority.URL, "service_id": "azima", "service_token": strings.Repeat("s", 32), "validation_token": strings.Repeat("v", 32)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth.SetHTTPClient(authority.Client())
+	auth := nebartva.New(config, nebartvaresource.WithTransport(authority.Client().Transport))
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

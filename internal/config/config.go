@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlos-sarmiento/nebartva/go/nebartvaresource"
 	"gopkg.in/yaml.v3"
 
 	"github.com/carlos-sarmiento/azima/internal/usbip"
@@ -28,13 +29,8 @@ type Host struct {
 		USBIP string `yaml:"usbip"`
 	} `yaml:"listen"`
 	StateDir string `yaml:"state_dir"`
-	Nebartva struct {
-		AuthorityURL    string `yaml:"authority_url"`
-		ServiceToken    string `yaml:"service_token"`
-		ValidationToken string `yaml:"validation_token"`
-		// Timeout is a unit-string duration such as 4s, above 0s and at most 30s.
-		Timeout *Duration `yaml:"timeout"`
-	} `yaml:"nebartva"`
+	// Nebartva is the standard nebartvaresource block, validated by nebartvaresource.
+	Nebartva    Nebartva `yaml:"nebartva"`
 	Workbenches []struct {
 		AgentID     string `yaml:"agent_id"`
 		TokenSHA256 string `yaml:"token_sha256"`
@@ -62,24 +58,44 @@ func (h Host) WorkbenchTokens() map[string]string {
 	return out
 }
 
-// NebartvaTimeout is the authority request timeout; zero (nebartva.timeout
-// omitted) means the client default of 4s.
-func (h Host) NebartvaTimeout() time.Duration {
-	if h.Nebartva.Timeout == nil {
-		return 0
+// ServiceID is Azima's Nebartva service ID, the default for
+// nebartva.service_id.
+const ServiceID = "azima"
+
+// Nebartva is the standard nebartva block: authority_url, service_id,
+// service_token or service_token_file, validation_token or
+// validation_token_file, and timeout (a unit-string duration, default 5s).
+// service_id may be omitted and defaults to azima, so configurations written
+// before the key was required keep loading.
+type Nebartva struct {
+	*nebartvaresource.Config
+}
+
+func (n *Nebartva) UnmarshalYAML(node *yaml.Node) error {
+	var raw map[string]any
+	if err := node.Decode(&raw); err != nil || raw == nil {
+		return fmt.Errorf("line %d: nebartva must be a mapping", node.Line)
 	}
-	return time.Duration(*h.Nebartva.Timeout)
+	if _, ok := raw["service_id"]; !ok {
+		raw["service_id"] = ServiceID
+	}
+	loaded, err := nebartvaresource.LoadConfig(raw)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", node.Line, err)
+	}
+	n.Config = loaded
+	return nil
 }
 
 func (h *Host) validate() error {
 	if h.Listen.HTTP == "" || h.Listen.USBIP == "" || h.StateDir == "" {
 		return errors.New("listen.http, listen.usbip, and state_dir are required")
 	}
-	if h.Nebartva.AuthorityURL == "" || h.Nebartva.ServiceToken == "" || h.Nebartva.ValidationToken == "" {
-		return errors.New("nebartva authority_url, service_token, and validation_token are required")
+	if h.Nebartva.Config == nil {
+		return errors.New("nebartva is required")
 	}
-	if t := h.Nebartva.Timeout; t != nil && (*t <= 0 || time.Duration(*t) > 30*time.Second) {
-		return errors.New("nebartva.timeout must be above 0s and at most 30s; omit it for the 4s default")
+	if h.Nebartva.ServiceToken.Value() == h.Nebartva.ValidationToken.Value() {
+		return errors.New("nebartva service_token and validation_token must differ")
 	}
 	seen := map[string]bool{}
 	for _, w := range h.Workbenches {

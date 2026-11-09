@@ -74,17 +74,16 @@ func TestMissingOrMalformedPrincipalFailsClosed(t *testing.T) {
 	body := []byte(`{}`)
 	good := `{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}`
 	malformed := map[string]string{
-		"null":                  `null`,
-		"not an object":         `"alice"`,
-		"empty agent":           strings.Replace(good, `"alice"`, `""`, 1),
-		"oversized agent":       strings.Replace(good, `"alice"`, `"`+strings.Repeat("a", 129)+`"`, 1),
-		"numeric agent":         strings.Replace(good, `"alice"`, `7`, 1),
-		"missing runtime":       strings.Replace(good, `"runtime_id":"runtime-1",`, "", 1),
-		"invalid runtime":       strings.Replace(good, `"runtime-1"`, `"RUNTIME"`, 1),
-		"empty fingerprint":     strings.Replace(good, `"fp-1"`, `""`, 1),
-		"oversized fingerprint": strings.Replace(good, `"fp-1"`, `"`+strings.Repeat("f", 129)+`"`, 1),
-		"invalid relay":         strings.Replace(good, `"fp-1"`, `"fp-1","relay_id":"Bad Relay"`, 1),
-		"unknown field":         strings.Replace(good, `"fp-1"`, `"fp-1","session_id":"raw"`, 1),
+		"null":              `null`,
+		"not an object":     `"alice"`,
+		"empty agent":       strings.Replace(good, `"alice"`, `""`, 1),
+		"oversized agent":   strings.Replace(good, `"alice"`, `"`+strings.Repeat("a", 129)+`"`, 1),
+		"numeric agent":     strings.Replace(good, `"alice"`, `7`, 1),
+		"missing runtime":   strings.Replace(good, `"runtime_id":"runtime-1",`, "", 1),
+		"invalid runtime":   strings.Replace(good, `"runtime-1"`, `"RUNTIME"`, 1),
+		"empty fingerprint": strings.Replace(good, `"fp-1"`, `""`, 1),
+		"numeric relay":     strings.Replace(good, `"fp-1"`, `"fp-1","relay_id":7`, 1),
+		"unknown field":     strings.Replace(good, `"fp-1"`, `"fp-1","session_id":"raw"`, 1),
 	}
 	replies := map[string]string{
 		"allow without principal":          `{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"session","expires_at":null,"retry":false}`,
@@ -113,19 +112,20 @@ func TestMissingOrMalformedPrincipalFailsClosed(t *testing.T) {
 	}
 }
 
-func TestAttestationLimitDefaultsTo32KiB(t *testing.T) {
+// Attestations of at least 32 KiB pass (see above); above the package's
+// 64 KiB limit they are refused before the authority is called.
+func TestAttestationLimitIs64KiB(t *testing.T) {
 	a := authorizer(t, func(w http.ResponseWriter, r *http.Request) { t.Error("authority called") })
 	r := mcpRequest("alice", nil)
-	r.Header.Set("Nebartva-Request", strings.Repeat("r", 32769))
+	r.Header.Set("Nebartva-Request", strings.Repeat("r", 65537))
 	if _, status := a.Authorize(t.Context(), r, nil, CapList, ""); status != http.StatusUnauthorized {
 		t.Fatalf("oversized attestation: %d", status)
 	}
 }
 
 func TestValidationAcceptsIssuerAgentIDs(t *testing.T) {
-	a, _ := New(Config{AuthorityURL: "https://nebartva.test", ServiceToken: serviceToken, ValidationToken: validationToken})
 	for _, agent := range []string{relayAgent, strings.Repeat("a", 63) + "." + strings.Repeat("b", 64)} {
-		out := validate(t, a, fmt.Sprintf(`{"agent_id":%q,"session_fingerprint":"fp","type":%q,"payload":{"port":"upper-blue"},"requested":{"scope":"session","standing":false,"ttl_seconds":7200}}`, agent, CapPort))
+		out := validate(t, fmt.Sprintf(`{"agent_id":%q,"session_fingerprint":"fp","type":%q,"payload":{"port":"upper-blue"},"requested":{"scope":"session","standing":false,"ttl_seconds":7200}}`, agent, CapPort))
 		if out["valid"] != true {
 			t.Fatalf("%s: %v", agent, out)
 		}

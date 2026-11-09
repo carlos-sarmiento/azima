@@ -11,6 +11,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlos-sarmiento/nebartva/go/nebartvaresource"
+)
+
+const (
+	version  = "nebartva.request-authorization.v1"
+	authnVer = "nebartva.request-authentication.v1"
 )
 
 var (
@@ -30,12 +37,19 @@ func authorizer(t *testing.T, handler http.HandlerFunc) *Authorizer {
 	t.Helper()
 	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
-	a, err := New(Config{AuthorityURL: server.URL, ServiceToken: serviceToken, ValidationToken: validationToken})
+	return New(testConfig(t, server.URL), nebartvaresource.WithTransport(server.Client().Transport))
+}
+
+func testConfig(t *testing.T, authority string) *nebartvaresource.Config {
+	t.Helper()
+	config, err := nebartvaresource.LoadConfig(map[string]any{
+		"authority_url": authority, "service_id": ServiceID,
+		"service_token": serviceToken, "validation_token": validationToken,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.SetHTTPClient(server.Client())
-	return a
+	return config
 }
 
 func mcpRequest(agent string, body []byte) *http.Request {
@@ -77,14 +91,15 @@ func TestAuthorizeDeviceKeepsGrant(t *testing.T) {
 	}
 }
 
-// Every check asks about the calling session with agent fallback, so
-// Nebartva alone decides which grant applies.
-func TestAuthorizeAsksForSessionWithAgentFallback(t *testing.T) {
+// Every check asks about the calling session (agent grants also cover it)
+// without the retired allow_agent_fallback flag, so Nebartva alone decides
+// which grant applies.
+func TestAuthorizeAsksForSession(t *testing.T) {
 	body := []byte(`{}`)
 	for capability, payload := range map[string]string{CapPort: `{"port":"upper-blue"}`, CapList: `{"resource":"azima"}`} {
 		a := authorizer(t, func(w http.ResponseWriter, r *http.Request) {
 			c, _ := requestedCapability(t, r)
-			if len(c) != 4 || string(c["type"]) != `"`+capability+`"` || string(c["payload"]) != payload || string(c["scope"]) != `"session"` || string(c["allow_agent_fallback"]) != "true" {
+			if len(c) != 3 || string(c["type"]) != `"`+capability+`"` || string(c["payload"]) != payload || string(c["scope"]) != `"session"` {
 				t.Errorf("%s: capability sent: %v", capability, c)
 			}
 			fmt.Fprintf(w, `{"version":%q,"allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, version, time.Now().Add(time.Hour).Unix())
@@ -138,7 +153,9 @@ func TestAuthorizeFailClosed(t *testing.T) {
 	}{
 		"denied":          {`{"version":"` + version + `","allowed":false,"reason":"no_grant","expires_at":null,"retry":false}`, 200, 403},
 		"authority error": {`oops`, 500, 503},
-		"unknown field":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"agent","expires_at":null,"retry":false,"x":1,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
+		"unknown field":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"agent","expires_at":null,"retry":false,"x":1,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 0},
+		"duplicate field": {`{"version":"` + version + `","allowed":true,"allowed":false,"grant_id":"g","scope":"agent","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
+		"redirect":        {``, 302, 503},
 		"no grant id":     {`{"version":"` + version + `","allowed":true,"scope":"session","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
 		"no scope":        {`{"version":"` + version + `","allowed":true,"grant_id":"g","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
 		"unknown scope":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"world","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
@@ -173,11 +190,11 @@ func TestGrantActive(t *testing.T) {
 		code int
 		body string
 	}{
-		"live":     {200, fmt.Sprintf(`{"grant_id":"live","active":true,"expires_at":%d}`, future)},
+		"live":     {200, fmt.Sprintf(`{"grant_id":"live","active":true,"expires_at":%d,"revoked_at":null}`, future)},
 		"revoked":  {200, fmt.Sprintf(`{"grant_id":"revoked","active":false,"expires_at":%d,"revoked_at":1}`, future)},
 		"gone":     {404, `{"error":"grant_not_found"}`},
 		"broken":   {503, ``},
-		"mismatch": {200, `{"grant_id":"other","active":true,"expires_at":null}`},
+		"mismatch": {200, `{"grant_id":"other","active":true,"expires_at":null,"revoked_at":null}`},
 	}
 	a := authorizer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer "+serviceToken {
@@ -197,48 +214,58 @@ func TestGrantActive(t *testing.T) {
 	}
 }
 
-func validate(t *testing.T, a *Authorizer, body string) map[string]any {
+func validationHandler(t *testing.T, lookup PortLookup) http.Handler {
+	return nebartvaresource.ValidationHandler(testConfig(t, "https://nebartva.test"), ValidationPolicy(lookup))
+}
+
+func validate(t *testing.T, body string) map[string]any {
 	t.Helper()
 	r := httptest.NewRequest("POST", "/.well-known/nebartva/validate", strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+validationToken)
 	w := httptest.NewRecorder()
-	a.ValidateHandler(func(id string) (string, bool) { return "Adafruit Metro ESP32-S3 (239a:8145)", id == "upper-blue" })(w, r)
+	validationHandler(t, func(id string) (string, bool) { return "Adafruit Metro ESP32-S3 (239a:8145)", id == "upper-blue" }).ServeHTTP(w, r)
 	var out map[string]any
 	json.Unmarshal(w.Body.Bytes(), &out)
 	return out
 }
 
 func TestValidation(t *testing.T) {
-	a, _ := New(Config{AuthorityURL: "https://nebartva.test", ServiceToken: serviceToken, ValidationToken: validationToken})
 	base := `{"agent_id":"alice","session_fingerprint":"fp","type":%q,"payload":%s,"requested":%s}`
 	cases := []struct {
 		name, typ, payload, requested string
 		valid                         bool
+		code                          string
 	}{
-		{"port 2h", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`, true},
-		{"port min", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":300}`, true},
-		{"port max", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":259200}`, true},
-		{"port too short", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":299}`, false},
-		{"port too long", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":259201}`, false},
-		{"port standing", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":true}`, false},
-		{"port agent standing", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":true}`, false},
-		{"port fractional ttl", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":600.5}`, false},
-		{"unknown port", CapPort, `{"port":"side-panel"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
-		{"extra payload", CapPort, `{"port":"upper-blue","x":"y"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
-		{"port agent scope", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false},
-		{"list standing", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":true}`, true},
-		{"list finite", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, true},
-		{"list wrong resource", CapList, `{"resource":"x"}`, `{"scope":"agent","standing":true}`, false},
-		{"list session scope", CapList, `{"resource":"azima"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false},
-		{"unknown type", "usb.admin", `{}`, `{"scope":"agent","standing":true}`, false},
+		{"port 2h", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`, true, ""},
+		{"port min", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":300}`, true, ""},
+		{"port max", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":259200}`, true, ""},
+		{"port too short", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":299}`, false, "ttl_out_of_range"},
+		{"port too long", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":259201}`, false, "ttl_out_of_range"},
+		{"port standing at session", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":true}`, false, "request_invalid"},
+		{"port agent standing", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":true}`, false, "scope_unsupported"},
+		{"port fractional ttl", CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":600.5}`, false, "request_invalid"},
+		{"unknown port", CapPort, `{"port":"side-panel"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false, "capability_invalid"},
+		{"extra payload", CapPort, `{"port":"upper-blue","x":"y"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false, "capability_invalid"},
+		{"port agent scope", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false, "scope_unsupported"},
+		{"list standing", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":true}`, true, ""},
+		{"list finite", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, true, ""},
+		{"list wrong resource", CapList, `{"resource":"x"}`, `{"scope":"agent","standing":true}`, false, "capability_invalid"},
+		{"list session scope", CapList, `{"resource":"azima"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false, "scope_unsupported"},
+		{"unknown type", "usb.admin", `{}`, `{"scope":"agent","standing":true}`, false, "capability_invalid"},
 	}
 	for _, c := range cases {
-		out := validate(t, a, fmt.Sprintf(base, c.typ, c.payload, c.requested))
+		out := validate(t, fmt.Sprintf(base, c.typ, c.payload, c.requested))
 		if out["valid"] != c.valid {
 			t.Errorf("%s: %v", c.name, out)
 		}
+		if code, _ := out["rejection_code"].(string); code != c.code {
+			t.Errorf("%s: rejection code %q, want %q", c.name, code, c.code)
+		}
+		if c.code == "ttl_out_of_range" && out["max_ttl_seconds"] != float64(MaxTTL) {
+			t.Errorf("%s: max_ttl_seconds %v", c.name, out["max_ttl_seconds"])
+		}
 	}
-	out := validate(t, a, fmt.Sprintf(base, CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`))
+	out := validate(t, fmt.Sprintf(base, CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`))
 	if req := out["requested_option"].(map[string]any); req["scope"] != "session" || req["standing"] != false || req["ttl_seconds"] != float64(7200) {
 		t.Fatalf("requested option must echo the session request: %v", req)
 	}
@@ -251,7 +278,7 @@ func TestValidation(t *testing.T) {
 			t.Fatalf("port alternatives must be finite and session-scoped: %v", o)
 		}
 	}
-	list := validate(t, a, fmt.Sprintf(base, CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`))
+	list := validate(t, fmt.Sprintf(base, CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`))
 	listOpts := list["approval_options"].([]any)
 	if len(listOpts) != 1 || listOpts[0].(map[string]any)["scope"] != "agent" || listOpts[0].(map[string]any)["standing"] != true {
 		t.Fatalf("timed list request must still offer standing agent access: %v", listOpts)
@@ -263,26 +290,36 @@ func TestValidation(t *testing.T) {
 	r := httptest.NewRequest("POST", "/.well-known/nebartva/validate", strings.NewReader(`{}`))
 	r.Header.Set("Authorization", "Bearer wrong")
 	w := httptest.NewRecorder()
-	a.ValidateHandler(nil)(w, r)
+	validationHandler(t, nil).ServeHTTP(w, r)
 	if w.Code != 401 {
 		t.Fatalf("bad token: %d", w.Code)
+	}
+	long := strings.Repeat("Device with a long name (1234:5678); ", 60)
+	crowded := nebartvaresource.ValidationHandler(testConfig(t, "https://nebartva.test"), ValidationPolicy(func(string) (string, bool) { return long, true }))
+	r = httptest.NewRequest("POST", "/.well-known/nebartva/validate", strings.NewReader(fmt.Sprintf(base, CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`)))
+	r.Header.Set("Authorization", "Bearer "+validationToken)
+	w = httptest.NewRecorder()
+	crowded.ServeHTTP(w, r)
+	var crowdedOut map[string]any
+	json.Unmarshal(w.Body.Bytes(), &crowdedOut)
+	if w.Code != 200 || crowdedOut["valid"] != true || len(crowdedOut["display"].(map[string]any)["summary"].(string)) > 1000 {
+		t.Fatalf("a crowded port must still validate with a summary within 1000 bytes: %d %v", w.Code, crowdedOut)
 	}
 }
 
 func TestRevocationHandler(t *testing.T) {
-	a, _ := New(Config{AuthorityURL: "https://nebartva.test", ServiceToken: serviceToken, ValidationToken: validationToken})
 	var got string
-	h := a.RevocationHandler(func(id string) { got = id })
+	h := nebartvaresource.RevocationHandler(testConfig(t, "https://nebartva.test"), RevocationHook(func(id string) { got = id }))
 	r := httptest.NewRequest("POST", "/.well-known/nebartva/revocations", strings.NewReader(`{"grant_id":"g1","revoked_at":1,"reason":"released_by_agent"}`))
 	r.Header.Set("Authorization", "Bearer "+validationToken)
 	w := httptest.NewRecorder()
-	h(w, r)
+	h.ServeHTTP(w, r)
 	if w.Code != 204 || got != "g1" {
 		t.Fatalf("%d %q", w.Code, got)
 	}
 	r = httptest.NewRequest("POST", "/.well-known/nebartva/revocations", strings.NewReader(`{"grant_id":"g2","revoked_at":1}`))
 	w = httptest.NewRecorder()
-	h(w, r)
+	h.ServeHTTP(w, r)
 	if w.Code != 401 || got != "g1" {
 		t.Fatal("unauthenticated revocation accepted")
 	}

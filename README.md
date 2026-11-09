@@ -58,11 +58,17 @@ MCP endpoint: `POST /mcp`. Tools:
   product, serial, bus ID), and who holds it.
 - Agents request `usb.list` at agent scope, standing or finite. They request
   `usb.port` at session scope, never standing, for 300 to 259,200 seconds;
-  the validation callback refuses any other request. A port grant covers
-  everything plugged into the port while it lasts.
-- Each tool call asks Nebartva whether the calling session holds the grant,
-  with agent fallback, and honors whichever grant Nebartva finds.
-- Azima passes the `Nebartva-Request` header (up to 32 KiB) to Nebartva
+  the validation callback refuses any other request with a standard
+  rejection code (`capability_invalid`, `scope_unsupported`,
+  `standing_unsupported`, `ttl_out_of_range`, or `request_invalid`). A port
+  grant covers everything plugged into the port while it lasts.
+- Each tool call asks Nebartva whether the calling session holds the grant
+  (an agent grant also covers it) and honors whichever grant Nebartva finds.
+- Nebartva checks, callbacks, and grant status reads use the shared Go
+  package `github.com/carlos-sarmiento/nebartva/go/nebartvaresource`; the host
+  config's `nebartva` block is its standard configuration block (`service_id` defaults to
+  `azima`, `timeout` to `5s`).
+- Azima passes the `Nebartva-Request` header (up to 64 KiB) to Nebartva
   unchanged and takes the caller's agent ID only from the verified principal
   in Nebartva's answer (`include_principal`). Relayed attestations from an MCP
   gateway and issuer agent IDs such as `mcpgw.laptop`
