@@ -19,11 +19,14 @@ import (
 )
 
 const (
-	ServiceID  = "azima"
-	CapList    = "usb.list"
-	CapPort    = "usb.port"
-	MinTTL     = 5 * 60
-	MaxTTL     = 72 * 60 * 60
+	ServiceID = "azima"
+	CapList   = "usb.list"
+	CapPort   = "usb.port"
+	MinTTL    = 5 * 60
+	MaxTTL    = 72 * 60 * 60
+	// ListMaxTTL caps finite usb.list grants at the authority maximum (one
+	// year), the limit an absent maximum meant before nebartvaresource 1.1.0.
+	ListMaxTTL = 365 * 24 * 60 * 60
 	listTarget = "azima"
 
 	ScopeAgent   = nebartvaresource.ScopeAgent
@@ -160,8 +163,9 @@ var portPresets = []struct {
 // usb.port names a port the host has configured (looked up live, with what
 // is plugged into it now for the approval card) and is a finite session
 // grant of 5 minutes to 72 hours, with the duration presets as alternatives.
-// Refusals carry the standard rejection codes.
-func ValidationPolicy(lookup PortLookup) nebartvaresource.ValidationPolicy {
+// Refusals carry the standard rejection codes. An invalid table is an error,
+// which the host treats as fatal at startup.
+func ValidationPolicy(lookup PortLookup) (nebartvaresource.ValidationPolicy, error) {
 	var portOptions []nebartvaresource.ApprovalOption
 	for _, preset := range portPresets {
 		portOptions = append(portOptions, nebartvaresource.ApprovalOption{
@@ -175,24 +179,27 @@ func ValidationPolicy(lookup PortLookup) nebartvaresource.ValidationPolicy {
 			Summary:  "See the Azima host's USB ports, what is plugged into each, and who holds them. Does not grant access to any port.",
 			Scopes:   []string{ScopeAgent},
 			Standing: nebartvaresource.StandingAllowed,
+			// Finite grants up to the authority maximum, as before 1.1.0,
+			// where an absent maximum meant one year.
+			MaxTTLSeconds: ListMaxTTL,
 			ApprovalOptions: []nebartvaresource.ApprovalOption{
 				{Label: "Standing", GrantOption: nebartvaresource.StandingOption()},
 			},
 		},
 		CapPort: {
-			Canonicalize: func(_ context.Context, request nebartvaresource.ValidationRequest) (any, *nebartvaresource.Rejection) {
+			Canonicalize: func(_ context.Context, request nebartvaresource.ValidationRequest) (any, *nebartvaresource.Rejection, error) {
 				var payload map[string]any
 				if json.Unmarshal(request.Payload, &payload) != nil || len(payload) != 1 {
-					return nil, &nebartvaresource.Rejection{Code: nebartvaresource.RejectCapabilityInvalid}
+					return nil, &nebartvaresource.Rejection{Code: nebartvaresource.RejectCapabilityInvalid}, nil
 				}
 				port, _ := payload["port"].(string)
 				if _, known := lookup(port); !known {
-					return nil, &nebartvaresource.Rejection{Code: nebartvaresource.RejectCapabilityInvalid}
+					return nil, &nebartvaresource.Rejection{Code: nebartvaresource.RejectCapabilityInvalid}, nil
 				}
 				if ttl := request.Requested.TTLSeconds; ttl != nil && *ttl < MinTTL {
-					return nil, &nebartvaresource.Rejection{Code: nebartvaresource.RejectTTLOutOfRange, MaxTTLSeconds: MaxTTL}
+					return nil, &nebartvaresource.Rejection{Code: nebartvaresource.RejectTTLOutOfRange, MaxTTLSeconds: MaxTTL}, nil
 				}
-				return Payload(CapPort, port), nil
+				return Payload(CapPort, port), nil, nil
 			},
 			Describe: func(request nebartvaresource.ValidationRequest, canonical any) nebartvaresource.Display {
 				port := canonical.(map[string]string)["port"]

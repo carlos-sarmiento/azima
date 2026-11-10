@@ -215,7 +215,12 @@ func TestGrantActive(t *testing.T) {
 }
 
 func validationHandler(t *testing.T, lookup PortLookup) http.Handler {
-	return nebartvaresource.ValidationHandler(testConfig(t, "https://nebartva.test"), ValidationPolicy(lookup))
+	t.Helper()
+	policy, err := ValidationPolicy(lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nebartvaresource.ValidationHandler(testConfig(t, "https://nebartva.test"), policy)
 }
 
 func validate(t *testing.T, body string) map[string]any {
@@ -249,6 +254,7 @@ func TestValidation(t *testing.T) {
 		{"port agent scope", CapPort, `{"port":"upper-blue"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, false, "scope_unsupported"},
 		{"list standing", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":true}`, true, ""},
 		{"list finite", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":600}`, true, ""},
+		{"list one year", CapList, `{"resource":"azima"}`, `{"scope":"agent","standing":false,"ttl_seconds":31536000}`, true, ""},
 		{"list wrong resource", CapList, `{"resource":"x"}`, `{"scope":"agent","standing":true}`, false, "capability_invalid"},
 		{"list session scope", CapList, `{"resource":"azima"}`, `{"scope":"session","standing":false,"ttl_seconds":600}`, false, "scope_unsupported"},
 		{"unknown type", "usb.admin", `{}`, `{"scope":"agent","standing":true}`, false, "capability_invalid"},
@@ -295,7 +301,7 @@ func TestValidation(t *testing.T) {
 		t.Fatalf("bad token: %d", w.Code)
 	}
 	long := strings.Repeat("Device with a long name (1234:5678); ", 60)
-	crowded := nebartvaresource.ValidationHandler(testConfig(t, "https://nebartva.test"), ValidationPolicy(func(string) (string, bool) { return long, true }))
+	crowded := validationHandler(t, func(string) (string, bool) { return long, true })
 	r = httptest.NewRequest("POST", "/.well-known/nebartva/validate", strings.NewReader(fmt.Sprintf(base, CapPort, `{"port":"upper-blue"}`, `{"scope":"session","standing":false,"ttl_seconds":7200}`)))
 	r.Header.Set("Authorization", "Bearer "+validationToken)
 	w = httptest.NewRecorder()

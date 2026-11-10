@@ -56,8 +56,9 @@ MCP endpoint: `POST /mcp`. Tools:
 
 - `list_ports` shows every configured port, the devices on it (vendor,
   product, serial, bus ID), and who holds it.
-- Agents request `usb.list` at agent scope, standing or finite. They request
-  `usb.port` at session scope, never standing, for 300 to 259,200 seconds;
+- Agents request `usb.list` at agent scope, standing or finite (up to one
+  year). They request `usb.port` at session scope, never standing, for 300
+  to 259,200 seconds;
   the validation callback refuses any other request with a standard
   rejection code (`capability_invalid`, `scope_unsupported`,
   `standing_unsupported`, `ttl_out_of_range`, or `request_invalid`). A port

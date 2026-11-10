@@ -123,28 +123,33 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	workbenches := hostapi.Workbenches{Tokens: cfg.WorkbenchTokens()}
 
+	validationPolicy, err := nebartva.ValidationPolicy(func(port string) (string, bool) {
+		if _, ok := cfg.USB.Ports[port]; !ok {
+			return "", false
+		}
+		var plugged []string
+		for _, d := range inventory.Devices() {
+			if d.Port == port {
+				plugged = append(plugged, d.Label())
+			}
+		}
+		if len(plugged) == 0 {
+			return "nothing", true
+		}
+		sort.Strings(plugged)
+		return strings.Join(plugged, "; "), true
+	})
+	if err != nil {
+		return fmt.Errorf("nebartva validation policy: %w", err)
+	}
+
 	go watchInventory(ctx, inventory, manager, log)
 	go manager.Run(ctx)
 
 	mux := newHostMux(hostHandlers{
-		MCP:   &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log},
-		State: hostapi.StateHandler(workbenches, manager),
-		Validate: nebartvaresource.ValidationHandler(cfg.Nebartva.Config, nebartva.ValidationPolicy(func(port string) (string, bool) {
-			if _, ok := cfg.USB.Ports[port]; !ok {
-				return "", false
-			}
-			var plugged []string
-			for _, d := range inventory.Devices() {
-				if d.Port == port {
-					plugged = append(plugged, d.Label())
-				}
-			}
-			if len(plugged) == 0 {
-				return "nothing", true
-			}
-			sort.Strings(plugged)
-			return strings.Join(plugged, "; "), true
-		})),
+		MCP:         &mcp.Server{Auth: auth, Inventory: inventory, Claims: manager, Ports: ports, Version: version, Log: log},
+		State:       hostapi.StateHandler(workbenches, manager),
+		Validate:    nebartvaresource.ValidationHandler(cfg.Nebartva.Config, validationPolicy),
 		Revocations: nebartvaresource.RevocationHandler(cfg.Nebartva.Config, nebartva.RevocationHook(manager.Revoked)),
 	})
 	httpServer := newHTTPServer(cfg.Listen.HTTP, mux)

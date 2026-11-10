@@ -20,9 +20,13 @@ func TestNebartvaCallbackRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	policy, err := nebartva.ValidationPolicy(func(port string) (string, bool) { return "nothing", port == "upper-blue" })
+	if err != nil {
+		t.Fatal(err)
+	}
 	var revoked []string
 	mux := newHostMux(hostHandlers{
-		Validate:    nebartvaresource.ValidationHandler(config, nebartva.ValidationPolicy(func(port string) (string, bool) { return "nothing", port == "upper-blue" })),
+		Validate:    nebartvaresource.ValidationHandler(config, policy),
 		Revocations: nebartvaresource.RevocationHandler(config, nebartva.RevocationHook(func(id string) { revoked = append(revoked, id) })),
 	})
 	server := httptest.NewServer(mux)
