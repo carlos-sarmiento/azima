@@ -502,7 +502,9 @@ func start(name string, args ...string) *exec.Cmd {
 	must(err)
 	cmd := exec.Command("/azima", args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+filepath.Join(dir, "ca.pem"))
+	// The host trusts the fake authority through its nebartva.ca_file and
+	// the guest through its own ca_file; the resource package ignores
+	// SSL_CERT_FILE.
 	must(cmd.Start())
 	return cmd
 }
@@ -526,13 +528,14 @@ nebartva:
   service_id: azima
   service_token: %s
   validation_token: %s
+  ca_file: %s/ca.pem
 workbenches:
   - {agent_id: alice, token_sha256: "sha256:%s"}
 usb:
   ports:
     %s: [%q]
     spare: ["9-9"]
-`, dir, serviceToken, validationToken, hex.EncodeToString(sum[:]), portName, gadgetBusID())
+`, dir, serviceToken, validationToken, dir, hex.EncodeToString(sum[:]), portName, gadgetBusID())
 	must(os.MkdirAll(linkDir, 0o755))
 	guestCfg := fmt.Sprintf("api_url: https://azima.test:8443\nusbip_address: azima-usbip.test:8444\ntoken: %s\nca_file: %s/ca.pem\ndev_dir: /run/vmdev\ntty_link_dir: %s\n", workbenchToken, dir, linkDir)
 	must(os.WriteFile(filepath.Join(dir, "host.yaml"), []byte(hostCfg), 0o600))

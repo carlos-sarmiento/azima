@@ -68,7 +68,9 @@ MCP endpoint: `POST /mcp`. Tools:
 - Nebartva checks, callbacks, and grant status reads use the shared Go
   package `github.com/carlos-sarmiento/nebartva/go/nebartvaresource`; the host
   config's `nebartva` block is its standard configuration block (`service_id` defaults to
-  `azima`, `timeout` to `5s`).
+  `azima`, `timeout` to `5s`). The package trusts the authority only through
+  its pinned Mozilla roots plus the block's optional `ca_file`, never the
+  system store or `SSL_CERT_FILE`.
 - Azima passes the `Nebartva-Request` header (up to 64 KiB) to Nebartva
   unchanged and takes the caller's agent ID only from the verified principal
   in Nebartva's answer (`include_principal`). Relayed attestations from an MCP

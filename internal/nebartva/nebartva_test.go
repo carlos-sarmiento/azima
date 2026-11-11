@@ -144,6 +144,18 @@ func TestAuthorizeHonorsTheAuthoritysDecision(t *testing.T) {
 	}
 }
 
+// TestAuthenticateRefusesReplay checks that a replayed attestation on a
+// listing request is refused with 401, not reported as an outage.
+func TestAuthenticateRefusesReplay(t *testing.T) {
+	body := []byte(`{}`)
+	a := authorizer(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"version":%q,"authenticated":false,"reason":"replay_detected","retry":false}`, authnVer)
+	})
+	if _, status := a.AuthenticateIdentity(t.Context(), mcpRequest("alice", body), body); status != http.StatusUnauthorized {
+		t.Fatalf("status %d want 401", status)
+	}
+}
+
 func TestAuthorizeFailClosed(t *testing.T) {
 	body := []byte(`{}`)
 	cases := map[string]struct {
@@ -160,7 +172,9 @@ func TestAuthorizeFailClosed(t *testing.T) {
 		"no scope":        {`{"version":"` + version + `","allowed":true,"grant_id":"g","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
 		"unknown scope":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"world","expires_at":null,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
 		"expired":         {fmt.Sprintf(`{"version":"%s","allowed":true,"grant_id":"g","scope":"session","expires_at":%d,"retry":false,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, version, time.Now().Unix()-1), 200, 503},
-		"retried allow":   {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"session","expires_at":null,"retry":true,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 503},
+		// The authority repeats its recorded allow for an attestation
+		// already used; the caller must sign a fresh request.
+		"replayed allow": {`{"version":"` + version + `","allowed":true,"grant_id":"g","scope":"session","expires_at":null,"retry":true,"principal":{"agent_id":"alice","runtime_id":"runtime-1","session_fingerprint":"fp-1"}}`, 200, 401},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
