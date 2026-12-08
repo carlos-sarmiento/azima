@@ -76,6 +76,14 @@ MCP endpoint: `POST /mcp`. Tools:
   in Nebartva's answer (`include_principal`). Relayed attestations from an MCP
   gateway and issuer agent IDs such as `mcpgw.laptop`
   therefore work; an answer without a valid principal fails with 503.
+- A Nebartva service identity (an agent ID such as `service.scheduler`) is
+  refused on `POST /mcp` with 403 `service_identity_http_only`: MCP is for
+  agents, and a service identity calls the host's HTTP API. The refusal
+  follows a Nebartva allow, so it names the HTTP API rather than `usb.list`
+  or `usb.port`. Where no grant matches, Nebartva denies the capability
+  before it identifies the caller, so there is no verified principal to
+  refuse and Azima answers the ordinary grant hint, exactly as it would for
+  an agent.
 - Listing needs only a verified identity, never a grant: `initialize`,
   `ping`, `tools/list`, `prompts/list`, `resources/list`,
   `resources/templates/list`, and the skill answer any caller Nebartva

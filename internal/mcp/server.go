@@ -150,7 +150,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			decision, status = s.Auth.Authorize(r.Context(), r, body, cap, port)
 		}
-		if status == http.StatusForbidden {
+		if status == http.StatusForbidden && !decision.ServiceIdentity {
 			payload, _ := json.Marshal(nebartva.Payload(cap, port))
 			hint := fmt.Sprintf("Nebartva grant required: type %s, payload %s, service %s, scope %s", cap, payload, nebartva.ServiceID, nebartva.ScopeFor(cap))
 			if cap == nebartva.CapPort {
@@ -161,6 +161,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		http.Error(w, "unsupported request", http.StatusForbidden)
+		return
+	}
+	// A Nebartva service identity is refused on the MCP path before any grant
+	// check (403 service_identity_http_only), and no grant makes it right: MCP
+	// is for agents, and a service identity calls the host's HTTP API. Name
+	// that instead of the generic status text or a grant hint.
+	if status == http.StatusForbidden && decision.ServiceIdentity {
+		http.Error(w, "a Nebartva service identity calls Azima's HTTP API, not MCP", status)
 		return
 	}
 	if status != 0 {

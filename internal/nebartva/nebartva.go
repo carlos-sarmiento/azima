@@ -64,6 +64,12 @@ type Decision struct {
 	AgentID   string
 	GrantID   string
 	ExpiresAt *time.Time // nil for standing grants
+	// ServiceIdentity marks the refusal of a Nebartva service identity on an
+	// MCP path (403 service_identity_http_only): MCP is for agents, and a
+	// service identity calls the service's HTTP API instead. The MCP server
+	// answers it plainly rather than naming a grant that would never make MCP
+	// right.
+	ServiceIdentity bool
 }
 
 // Authorizer adapts the shared resource package to Azima's MCP server and
@@ -75,6 +81,13 @@ type Authorizer struct {
 // New builds the authorizer for a loaded nebartva block.
 func New(config *nebartvaresource.Config, options ...nebartvaresource.AuthorizerOption) *Authorizer {
 	return &Authorizer{resource: nebartvaresource.NewAuthorizer(config, options...)}
+}
+
+// isServiceIdentity reports whether err is the package's refusal of a
+// Nebartva service identity on an MCP path.
+func isServiceIdentity(err error) bool {
+	resourceErr, ok := nebartvaresource.AsError(err)
+	return ok && resourceErr.Category == nebartvaresource.CategoryServiceIdentityHTTPOnly
 }
 
 // status maps a package failure to the HTTP status Azima answers with.
@@ -110,7 +123,7 @@ func (a *Authorizer) Authorize(ctx context.Context, r *http.Request, body []byte
 		Type: capability, Payload: Payload(capability, port),
 	}))
 	if err != nil {
-		return Decision{}, status(err)
+		return Decision{ServiceIdentity: isServiceIdentity(err)}, status(err)
 	}
 	return Decision{AgentID: authorization.Principal.AgentID, GrantID: authorization.GrantID, ExpiresAt: authorization.ExpiresAt}, 0
 }
@@ -123,7 +136,7 @@ func (a *Authorizer) AuthenticateIdentity(ctx context.Context, r *http.Request, 
 	}
 	authentication, err := a.resource.Authenticate(ctx, f)
 	if err != nil {
-		return Decision{}, status(err)
+		return Decision{ServiceIdentity: isServiceIdentity(err)}, status(err)
 	}
 	return Decision{AgentID: authentication.Principal.AgentID}, 0
 }
