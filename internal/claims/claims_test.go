@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,38 @@ type fakeKernel struct {
 	mu           sync.Mutex
 	used         map[string]bool
 	disconnected []string
+	entries      []string
+	gone         map[string]bool
+	freed        []string
+}
+
+func (k *fakeKernel) MatchBusIDs() ([]string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return append([]string{}, k.entries...), nil
+}
+
+func (k *fakeKernel) Free(busID string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.freed = append(k.freed, busID)
+	for i, e := range k.entries {
+		if e == busID {
+			k.entries = append(k.entries[:i], k.entries[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
+func (k *fakeKernel) Stranded(entries []string) []string {
+	var out []string
+	for _, e := range entries {
+		if k.gone[e] {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (k *fakeKernel) Status(busID string) int {
@@ -360,5 +393,25 @@ func TestClaimsOnUnconfiguredPortsAreDropped(t *testing.T) {
 	r.load(t)
 	if _, a := r.m.Workbench("alice"); len(a) != 0 {
 		t.Fatalf("claim on a removed port survived: %+v", a)
+	}
+}
+
+func TestReleaseUnclaimedFreesOnlyFreePresentEntries(t *testing.T) {
+	r := newRig(t)
+	r.inv["held"] = hostusb.Device{ID: "held", Port: "upper-black", BusID: "1-1.3", Speed: "12"}
+	r.kernel.entries = []string{"1-1.1", "1-1.2", "1-1.3", "1-1.9", "1-1.4"}
+	r.kernel.gone = map[string]bool{"1-1.4": true}
+	if _, err := r.m.Claim("alice", "upper-black", "g1", r.now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	r.m.ReleaseUnclaimed()
+	// 1-1.1 and 1-1.2 sit on unclaimed ports; 1-1.3 is on a held port, 1-1.9
+	// is not on a lendable port and 1-1.4's device is gone.
+	if got := strings.Join(r.kernel.freed, " "); got != "1-1.1 1-1.2" {
+		t.Fatalf("freed %q", got)
+	}
+	r.m.ReleaseUnclaimed()
+	if len(r.kernel.freed) != 2 {
+		t.Fatalf("second pass freed again: %v", r.kernel.freed)
 	}
 }

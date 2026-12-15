@@ -361,6 +361,32 @@ func reidentify(product, serial string, gap time.Duration) {
 	must(os.WriteFile(udc, []byte("dummy_udc.0"), 0))
 }
 
+const matchBusID = "/sys/bus/usb/drivers/usbip-host/match_busid"
+
+// matchBusIDHas reports whether usbip-host's match_busid table lists busID;
+// a failed read is an error, not an empty table.
+func matchBusIDHas(busID string) (bool, error) {
+	b, err := os.ReadFile(matchBusID)
+	return slices.Contains(strings.Fields(string(b)), busID), err
+}
+
+// driverOf names busID's bound driver; an unbound device is an error.
+func driverOf(busID string) (string, error) {
+	target, err := os.Readlink("/sys/bus/usb/devices/" + busID + "/driver")
+	return filepath.Base(target), err
+}
+
+// releasedToHost reports whether busID left the match_busid table and is
+// bound to hostDriver again.
+func releasedToHost(busID, hostDriver string) bool {
+	listed, err := matchBusIDHas(busID)
+	if err != nil || listed {
+		return false
+	}
+	d, err := driverOf(busID)
+	return err == nil && d == hostDriver
+}
+
 func readFile(path string) string {
 	b, _ := os.ReadFile(path)
 	return string(b)
@@ -567,6 +593,9 @@ usb:
 	code, _, body = tool("alice", "attach_port", dev)
 	check("attach requires usb.port grant", code == 403 && strings.Contains(body, `{"port":"e2e"}`), code, body)
 
+	hostDriver, err := driverOf(gadgetBusID())
+	check("gadget starts on a host driver", err == nil && hostDriver != "usbip-host", hostDriver, err)
+
 	g1 := auth.grant("alice", "usb.port", map[string]string{"port": portName}, time.Hour)
 	code, res, body := tool("alice", "attach_port", dev)
 	check("attach with grant", code == 200 && res != nil, code, body)
@@ -592,7 +621,7 @@ usb:
 		target, err := os.Readlink(linkDir + "/bus/usb")
 		return n != "" && err == nil && target == "/run/vmdev/bus/usb"
 	}(), guestNodes())
-	err := serialWorks("1")
+	err = serialWorks("1")
 	check("bytes flow both ways", err == nil, err)
 	who, state = heldBy("carol")
 	check("other agent sees holder", who == "alice" && state == "connected", who, state)
@@ -679,6 +708,9 @@ usb:
 	_, _, body = tool("alice", "release_port", dev)
 	check("release", body == "", body)
 	check("release detaches the workbench", waitFor(5*time.Second, func() bool { return guestAttachments() == 0 && guestTTY() == "" }))
+	// usbip-host has only 16 match_busid entries; a release must free its own
+	// and hand the device back to the driver it had before it was lent.
+	check("release frees the usbip-host entry and restores the host driver", waitFor(5*time.Second, func() bool { return releasedToHost(gadgetBusID(), hostDriver) }), readFile(matchBusID), hostDriver)
 	code, _, body = tool("alice", "attach_port", dev)
 	check("reattach under the same grant", code == 200 && body == "", code, body)
 	check("reattached device works", waitFor(15*time.Second, func() bool { return guestTTY() != "" && serialWorks("4") == nil }))
@@ -705,6 +737,7 @@ usb:
 	tool("alice", "attach_port", dev)
 	check("short grant attaches", waitFor(15*time.Second, func() bool { return guestTTY() != "" }))
 	check("expiry disconnects at the deadline", waitFor(25*time.Second, func() bool { return guestAttachments() == 0 }))
+	check("expiry frees the usbip-host entry and restores the host driver", waitFor(5*time.Second, func() bool { return releasedToHost(gadgetBusID(), hostDriver) }), readFile(matchBusID), hostDriver)
 	code, _, body = tool("carol", "attach_port", dev)
 	check("port free for the next agent", code == 200 && body == "", code, body)
 

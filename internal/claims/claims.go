@@ -38,6 +38,13 @@ const (
 type Kernel interface {
 	Status(busID string) int
 	Disconnect(busID string) error
+	// MatchBusIDs lists usbip-host's match_busid entries.
+	MatchBusIDs() ([]string, error)
+	// Free releases busID's match_busid entry, binding the device first if
+	// needed so the kernel can free it.
+	Free(busID string) error
+	// Stranded lists entries whose device is gone or is now a hub.
+	Stranded(entries []string) []string
 }
 
 type Grants interface {
@@ -112,6 +119,8 @@ type Manager struct {
 	now       func() time.Time
 	// syncChecks runs grant checks inline (tests).
 	syncChecks bool
+	// stranded is the last reported set of match_busid entries Azima cannot free.
+	stranded string
 }
 
 // New loads persisted claims for the configured ports; claims on ports that
@@ -269,6 +278,53 @@ func (m *Manager) disconnect(port string) {
 	for _, d := range on(port, m.inventory.Devices()) {
 		if err := m.kernel.Disconnect(d.BusID); err != nil {
 			m.log.Error("disconnect", "port", port, "device", d.ID, "busid", d.BusID, "error", err)
+		}
+	}
+}
+
+// ReleaseUnclaimed frees usbip-host match_busid entries that belong to
+// devices on ports nobody holds. The kernel has only 16 entries, and Azima's
+// release used to leave every entry it used behind, so the table filled up
+// and new device paths could no longer be imported. An entry is freed by
+// binding its device to usbip-host (which re-records the device in the entry)
+// and releasing it again; devices already bound are just released. Ports with
+// a claim are left alone: their holder may be importing, and the next release
+// frees them. Entries whose device is gone or is now a hub cannot be freed
+// until a device returns to that path or usbip-host is reloaded; they are
+// logged once per change.
+func (m *Manager) ReleaseUnclaimed() {
+	entries, err := m.kernel.MatchBusIDs()
+	if err != nil {
+		m.log.Error("read usbip-host match_busid", "error", err)
+		return
+	}
+	devices := m.inventory.Devices()
+	port := map[string]string{}
+	for _, d := range devices {
+		port[d.BusID] = d.Port
+	}
+	stranded := m.kernel.Stranded(entries)
+	gone := map[string]bool{}
+	for _, b := range stranded {
+		gone[b] = true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, busID := range entries {
+		p, lendable := port[busID]
+		if !lendable || gone[busID] || m.claims[p] != nil {
+			continue
+		}
+		if err := m.kernel.Free(busID); err != nil {
+			m.log.Error("free usbip-host entry of an unclaimed device", "port", p, "busid", busID, "error", err)
+			continue
+		}
+		m.log.Info("freed usbip-host entry of an unclaimed device", "port", p, "busid", busID)
+	}
+	if s := strings.Join(stranded, " "); s != m.stranded {
+		m.stranded = s
+		if len(stranded) > 0 {
+			m.log.Warn("usbip-host match_busid entries are stranded until their device returns or usbip-host is reloaded", "count", len(stranded), "total", len(entries), "busids", s)
 		}
 	}
 }

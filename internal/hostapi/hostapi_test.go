@@ -60,6 +60,10 @@ func (k *fakeKernel) Disconnect(busID string) error {
 	return nil
 }
 
+func (k *fakeKernel) MatchBusIDs() ([]string, error) { return nil, nil }
+func (k *fakeKernel) Free(string) error              { return nil }
+func (k *fakeKernel) Stranded([]string) []string     { return nil }
+
 type inv map[string]hostusb.Device
 
 func (i inv) Devices() map[string]hostusb.Device { return i }

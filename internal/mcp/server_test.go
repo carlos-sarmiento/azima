@@ -48,8 +48,11 @@ func (i inv) Devices() map[string]hostusb.Device { return i }
 
 type kernel struct{}
 
-func (kernel) Status(string) int       { return 0 }
-func (kernel) Disconnect(string) error { return nil }
+func (kernel) Status(string) int              { return 0 }
+func (kernel) Disconnect(string) error        { return nil }
+func (kernel) MatchBusIDs() ([]string, error) { return nil, nil }
+func (kernel) Free(string) error              { return nil }
+func (kernel) Stranded([]string) []string     { return nil }
 
 type grants struct{}
 

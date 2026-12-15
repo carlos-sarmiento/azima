@@ -143,6 +143,7 @@ func runHost(ctx context.Context, args []string, log *slog.Logger) error {
 		return fmt.Errorf("nebartva validation policy: %w", err)
 	}
 
+	manager.ReleaseUnclaimed()
 	go watchInventory(ctx, inventory, manager, log)
 	go manager.Run(ctx)
 
@@ -239,6 +240,7 @@ func watchInventory(ctx context.Context, inv *hostusb.Cache, m *claims.Manager, 
 			}
 			if changed {
 				m.Changed()
+				m.ReleaseUnclaimed()
 			}
 		}
 	}
