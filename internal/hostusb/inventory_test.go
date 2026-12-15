@@ -43,7 +43,7 @@ func fixture(t *testing.T, devs []fakeDev) string {
 }
 
 func dev(vid, pid string, extra map[string]string) map[string]string {
-	m := map[string]string{"idVendor": vid, "idProduct": pid, "bDeviceClass": "00", "speed": "12", "busnum": "1", "devnum": "5"}
+	m := map[string]string{"idVendor": vid, "idProduct": pid, "bDeviceClass": "00", "speed": "12", "busnum": "1", "devnum": "5", "bConfigurationValue": "1"}
 	for k, v := range extra {
 		m[k] = v
 	}
@@ -90,6 +90,57 @@ func TestScanClassifiesExternalDevices(t *testing.T) {
 	}
 	if got[0].Port != "black" || got[0].BusID != "1-1.8.2" {
 		t.Errorf("device behind a hub not lent with its port: %+v", got[0])
+	}
+}
+
+// The kernel shows an empty bConfigurationValue when a device has no active
+// configuration. Whether that is a fault depends on the hub port's cached
+// state: after failed resets it reads "not attached"; after a power refusal
+// the device stays "addressed" and a workbench can still configure it.
+func TestScanReportsHealthFromCachedState(t *testing.T) {
+	unconfigured := map[string]string{"bConfigurationValue": ""}
+	root := fixture(t, []fakeDev{
+		{busID: "1-1.1", attrs: dev("0403", "6001", map[string]string{"serial": "OK"})},
+		{busID: "1-1.2", attrs: dev("0403", "6001", map[string]string{"serial": "STUCK", "bConfigurationValue": ""})},
+		{busID: "1-1.3", attrs: dev("feed", "6061", map[string]string{"serial": "POWER", "bConfigurationValue": ""})},
+		{busID: "1-1.4", attrs: dev("1209", "0009", unconfigured)}, // port state unreadable
+	})
+	base := filepath.Join(root, "sys/bus/usb/devices")
+	for busID, state := range map[string]string{"1-1.1": "configured", "1-1.2": "not attached", "1-1.3": "addressed"} {
+		os.MkdirAll(filepath.Join(base, busID, "port"), 0o755)
+		os.WriteFile(filepath.Join(base, busID, "port", "state"), []byte(state+"\n"), 0o644)
+	}
+	ports := map[string][]string{"p": {"1-1"}}
+	got, err := Sysfs{Root: root, Ports: ports}.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][2]string{
+		"1-1.1": {HealthOK, ""},
+		"1-1.2": {HealthUnhealthy, NoteStuck},
+		"1-1.3": {HealthOK, NoteUnconfigured},
+		"1-1.4": {HealthOK, NoteUnconfigured},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v", got)
+	}
+	for _, d := range got {
+		if w := want[d.BusID]; d.Health != w[0] || d.HealthNote != w[1] {
+			t.Errorf("%s: got %q/%q want %q/%q", d.BusID, d.Health, d.HealthNote, w[0], w[1])
+		}
+	}
+
+	// Health changes are reported as inventory changes so claims republish.
+	c := &Cache{Sysfs: Sysfs{Root: root, Ports: ports}}
+	if changed, err := c.Refresh(); err != nil || !changed {
+		t.Fatalf("first refresh: %v %v", changed, err)
+	}
+	if changed, _ := c.Refresh(); changed {
+		t.Fatal("unchanged rescan reported a change")
+	}
+	os.WriteFile(filepath.Join(base, "1-1.2", "bConfigurationValue"), []byte("1\n"), 0o644)
+	if changed, _ := c.Refresh(); !changed {
+		t.Fatal("recovery was not reported as a change")
 	}
 }
 

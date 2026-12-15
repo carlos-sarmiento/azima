@@ -202,8 +202,15 @@ func (g debugGrants) GrantActive(ctx context.Context, grantID string) (bool, err
 	return g.Grants.GrantActive(ctx, grantID)
 }
 
-// watchInventory rescans on USB uevents. If the netlink socket fails the
-// watcher falls back to rescanning every few seconds.
+// RescanInterval bounds how long a health change can go unnoticed. A scan
+// reads only attributes the kernel already holds, so it sends no USB
+// requests.
+const RescanInterval = 10 * time.Second
+
+// watchInventory rescans on USB uevents and every RescanInterval: a device
+// left behind by failed port resets changes health without a uevent. If the
+// netlink socket fails the watcher falls back to rescanning every few
+// seconds.
 func watchInventory(ctx context.Context, inv *hostusb.Cache, m *claims.Manager, log *slog.Logger) {
 	events := make(chan struct{}, 1)
 	signal := func() {
@@ -220,6 +227,18 @@ func watchInventory(ctx context.Context, inv *hostusb.Cache, m *claims.Manager, 
 					signal()
 					time.Sleep(5 * time.Second)
 				}
+			}
+		}
+	}()
+	go func() {
+		t := time.NewTicker(RescanInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				signal()
 			}
 		}
 	}()

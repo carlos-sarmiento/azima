@@ -138,6 +138,12 @@ node names may change.
   device on another port.
 - **State `empty`:** nothing is plugged into the port, or the device is
   re-enumerating; it attaches on its own when it appears.
+- **State `unhealthy`, or `health: unhealthy` in `list_ports`:** the device
+  stopped responding and the host could not reset it. It is not lent until it
+  is replugged or its hub is power-cycled; `health_note` says why. Ask the
+  host's owner rather than retrying. A `health_note` on an `ok` device is
+  information only: for example, the host refused its power request but a
+  workbench can still use it.
 - **State `suspended`:** Azima cannot currently confirm your grant with
   Nebartva; the port reconnects once it can.
 - **Disconnected unexpectedly:** your grant was revoked or expired. Request a

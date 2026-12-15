@@ -33,6 +33,7 @@ const (
 	StateConnected = "connected" // USB/IP connection live
 	StateEmpty     = "empty"     // nothing plugged into the port (or re-enumerating)
 	StateSuspended = "suspended" // grant unconfirmed past Tolerance
+	StateUnhealthy = "unhealthy" // device stuck after failed resets; not lent
 )
 
 type Kernel interface {
@@ -353,23 +354,32 @@ func (m *Manager) attachments(c *Claim, devices map[string]hostusb.Device) []Att
 	out := make([]Attachment, 0, len(present))
 	for _, d := range present {
 		state := StateWaiting
-		if m.kernel.Status(d.BusID) == hostusb.StatusUsed {
+		switch {
+		case m.kernel.Status(d.BusID) == hostusb.StatusUsed:
 			state = StateConnected
+		case d.Health == hostusb.HealthUnhealthy:
+			state = StateUnhealthy
 		}
 		out = append(out, Attachment{Port: c.Port, DeviceID: d.ID, BusID: d.BusID, Speed: d.Speed, State: state})
 	}
 	return out
 }
 
-// portState summarizes a port: connected when any device is connected.
+// portState summarizes a port independently of device order: connected
+// when any device is connected, then unhealthy when any device is stuck, so
+// the fault shows even when other devices on the port can still be lent.
 func portState(atts []Attachment) string {
-	state := atts[0].State
+	has := map[string]bool{}
 	for _, a := range atts {
-		if a.State == StateConnected {
-			return StateConnected
-		}
+		has[a.State] = true
 	}
-	return state
+	switch {
+	case has[StateConnected]:
+		return StateConnected
+	case has[StateUnhealthy]:
+		return StateUnhealthy
+	}
+	return atts[0].State
 }
 
 // Workbench returns agentID's attachments and the state version.
@@ -426,15 +436,15 @@ func (m *Manager) Holders(viewer string) map[string]Holder {
 }
 
 // AuthorizeImport reports the port and device a workbench may import at
-// busID: a device on a port it holds. Suspended or expired claims are
-// refused.
+// busID: a healthy device on a port it holds. Suspended or expired claims
+// and unhealthy devices are refused.
 func (m *Manager) AuthorizeImport(agentID, busID string) (port, deviceID string, ok bool) {
 	devices := m.inventory.Devices()
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, d := range devices {
-		if d.BusID != busID {
+		if d.BusID != busID || d.Health == hostusb.HealthUnhealthy {
 			continue
 		}
 		c, held := m.claims[d.Port]

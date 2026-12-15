@@ -26,7 +26,41 @@ type Device struct {
 	Product      string `json:"product,omitempty"`
 	Serial       string `json:"serial,omitempty"`
 	Speed        string `json:"speed"`
-	Driver       string `json:"-"`
+	// Health is HealthOK or HealthUnhealthy; HealthNote explains either.
+	Health     string `json:"health"`
+	HealthNote string `json:"health_note,omitempty"`
+	Driver     string `json:"-"`
+}
+
+// Device health. Only HealthOK devices are lent.
+const (
+	HealthOK        = "ok"
+	HealthUnhealthy = "unhealthy"
+)
+
+// Health notes.
+const (
+	NoteUnconfigured = "the host did not select a configuration (for example, it refused the device's power request); a workbench can still configure it"
+	NoteStuck        = "the device has no configuration and its hub port reports it detached, which happens after failed resets; it will not work until it is replugged or its hub is power-cycled"
+)
+
+// health classifies busID from attributes the kernel already holds. It never
+// reads attributes that send USB requests, such as the hub port's disable
+// file or the device's descriptors.
+//
+// A device without an active configuration is either one the host chose not
+// to configure, typically after refusing its power request (its hub port
+// still reads "addressed" and a workbench can configure it), or one left
+// behind by failed port resets (its hub port reads "not attached"). Only the
+// second is unhealthy.
+func (s Sysfs) health(busID string) (string, string) {
+	if cfg := s.attr(busID, "bConfigurationValue"); cfg != "" && cfg != "0" {
+		return HealthOK, ""
+	}
+	if s.attr(busID, "port/state") == "not attached" {
+		return HealthUnhealthy, NoteStuck
+	}
+	return HealthOK, NoteUnconfigured
 }
 
 // Label is a short human description for approvals and listings.
@@ -117,6 +151,7 @@ func (s Sysfs) Scan() ([]Device, error) {
 			Speed:        s.attr(busID, "speed"),
 			Driver:       s.driver(busID),
 		}
+		d.Health, d.HealthNote = s.health(busID)
 		if d.VendorID == "" || d.ProductID == "" || deny[d.VendorID+":"+d.ProductID] || deny[busID] {
 			continue
 		}
@@ -214,7 +249,8 @@ type Cache struct {
 	devices map[string]Device
 }
 
-// Refresh rescans sysfs and reports whether the shareable set changed.
+// Refresh rescans sysfs and reports whether the shareable set or any
+// device's health changed.
 func (c *Cache) Refresh() (bool, error) {
 	list, err := c.Sysfs.Scan()
 	if err != nil {
@@ -228,7 +264,7 @@ func (c *Cache) Refresh() (bool, error) {
 	defer c.mu.Unlock()
 	changed := len(next) != len(c.devices)
 	for id, d := range next {
-		if old, ok := c.devices[id]; !ok || old.BusID != d.BusID {
+		if old, ok := c.devices[id]; !ok || old.BusID != d.BusID || old.Health != d.Health {
 			changed = true
 		}
 	}

@@ -385,6 +385,70 @@ func TestPortClaimLendsWhateverIsPluggedIn(t *testing.T) {
 	}
 }
 
+func TestUnhealthyDevicesAreNotLent(t *testing.T) {
+	r := newRig(t)
+	if _, err := r.m.Claim("alice", "lower-blue", "g1", r.now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	stuck := r.inv["ftdi"]
+	stuck.Health = hostusb.HealthUnhealthy
+	r.inv["ftdi"] = stuck
+	if _, a := r.m.Workbench("alice"); len(a) != 1 || a[0].State != StateUnhealthy || a[0].BusID != "1-1.2" {
+		t.Fatalf("stuck device: %+v", a)
+	}
+	if h := r.m.Holders("carol")["lower-blue"]; h.State != StateUnhealthy {
+		t.Fatalf("holder view of a stuck device: %+v", h)
+	}
+	if _, _, ok := r.m.AuthorizeImport("alice", "1-1.2"); ok {
+		t.Fatal("imported an unhealthy device")
+	}
+
+	// A device the host did not configure is still lent.
+	stuck.Health, stuck.HealthNote = hostusb.HealthOK, hostusb.NoteUnconfigured
+	r.inv["ftdi"] = stuck
+	if _, a := r.m.Workbench("alice"); len(a) != 1 || a[0].State != StateWaiting {
+		t.Fatalf("unconfigured device: %+v", a)
+	}
+	if _, _, ok := r.m.AuthorizeImport("alice", "1-1.2"); !ok {
+		t.Fatal("refused an unconfigured but healthy device")
+	}
+
+	// A live connection is reported as connected even if health flips; the
+	// workbench sees the transfer errors itself.
+	stuck.Health = hostusb.HealthUnhealthy
+	r.inv["ftdi"] = stuck
+	r.kernel.used["1-1.2"] = true
+	if _, a := r.m.Workbench("alice"); a[0].State != StateConnected {
+		t.Fatalf("connected device: %+v", a)
+	}
+}
+
+// A hub port with one stuck and one lendable device reports unhealthy
+// whichever socket each is in, and connected wins over both.
+func TestMixedHealthPortStateIgnoresSocketOrder(t *testing.T) {
+	for _, stuckBus := range []string{"1-1.1.1", "1-1.1.3"} {
+		r := newRig(t)
+		r.m.Claim("alice", "upper-blue", "g1", r.now.Add(time.Hour))
+		delete(r.inv, "esp")
+		okBus := "1-1.1.1"
+		if stuckBus == okBus {
+			okBus = "1-1.1.3"
+		}
+		r.inv["ok"] = hostusb.Device{ID: "ok", Port: "upper-blue", BusID: okBus, Health: hostusb.HealthOK}
+		r.inv["stuck"] = hostusb.Device{ID: "stuck", Port: "upper-blue", BusID: stuckBus, Health: hostusb.HealthUnhealthy}
+		if h := r.m.Holders("carol")["upper-blue"]; h.State != StateUnhealthy {
+			t.Fatalf("stuck at %s: holder state %q", stuckBus, h.State)
+		}
+		if _, _, ok := r.m.AuthorizeImport("alice", okBus); !ok {
+			t.Fatalf("stuck at %s: healthy neighbour refused", stuckBus)
+		}
+		r.kernel.used[okBus] = true
+		if h := r.m.Holders("carol")["upper-blue"]; h.State != StateConnected {
+			t.Fatalf("stuck at %s: connected port shows %q", stuckBus, h.State)
+		}
+	}
+}
+
 func TestClaimsOnUnconfiguredPortsAreDropped(t *testing.T) {
 	r := newRig(t)
 	r.m.Claim("alice", "upper-black", "g1", r.now.Add(time.Hour))
