@@ -1,0 +1,15 @@
+title = "azima gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# Reviewed synthetic test fixtures only. config_test.go holds sha256("test")
+# as a workbench token digest and runs of one repeated letter as tokens.
+# relayed-attestation.jws is the synthetic vector published in Nebartva's
+# pkg/nebartvamint/testdata/vectors.json (signed by a test key).
+[allowlist]
+description = "Reviewed synthetic test fixtures"
+paths = [
+  '''(^|/)internal/config/config_test\.go$''',
+  '''(^|/)internal/nebartva/testdata/relayed-attestation\.jws$''',
+]

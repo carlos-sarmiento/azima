@@ -8,7 +8,7 @@ point.
 
 Grants are per port because a port is what Azima can actually control: a
 board changes its USB identity when it enters a bootloader, and a hub puts
-several devices behind one port. The deployed seven-port hub uses
+several devices behind one port. A seven-port hub, for example, uses
 `port-1` through `port-7`, with each name covering both USB 2 and USB 3 paths
 of one socket. The Raspberry Pi's own ports are excluded. Use `list_ports`
 for the configured names and connected devices.
@@ -131,11 +131,13 @@ Nebartva. Leave it unset in normal operation.
 
 ## Configuration
 
-Both modes read strict YAML from `--config FILE` (mode 0600) or from Kalip
-with `--config-url` and `--config-token-file` (or the `AZIMA_CONFIG*`
-environment variables). See `deploy/host.example.yaml` and
-`deploy/guest.example.yaml`. The host container needs `--privileged` (sysfs
-writes for `usbip-host` and `usbip_sockfd`), a volume at `/var/lib/azima`, and
+Both modes read strict YAML from `--config FILE` (mode 0600), usually a
+mounted file, or fetch it over HTTPS with `--config-url` and
+`--config-token-file` (or the `AZIMA_CONFIG*` environment variables), for
+example from a [Kalip](https://github.com/carlos-sarmiento/kalip) server. See `deploy/host.example.yaml` and
+`deploy/guest.example.yaml`. The host container runs as root and needs
+`--privileged` (sysfs writes for `usbip-host` and `usbip_sockfd` are
+root-only), a volume at `/var/lib/azima`, and
 a TLS proxy in front: HTTP to port 8740 and a TLS-terminating TCP
 route to port 8741.
 
@@ -143,27 +145,31 @@ route to port 8741.
 
 `workbench/` builds `ghcr.io/carlos-sarmiento/azima-workbench` (published on
 every push to `main`). It runs only under the `kata-azima` Docker runtime with
-`CAP_SYS_ADMIN`. The entrypoint mounts the VM's own sysfs and devtmpfs under
+`CAP_SYS_ADMIN`, and its PID 1 runs as root inside the Kata VM. The agent
+logs in as `agent` (uid and gid 10001 unless `AGENT_UID` remaps it). The
+entrypoint mounts the VM's own sysfs and devtmpfs under
 `/run/azima`, seeds the persistent `/home/agent`, reinstalls packages listed in
-`~/.workbench/apt-packages`, fetches the guest config from Kalip (or uses a
-mounted `/run/azima/guest.yaml`), and runs `sshd` plus `azima guest`.
+`~/.workbench/apt-packages`, uses the guest config mounted at
+`/run/azima/guest.yaml` or renders it there with `kalip-init`, and runs
+`sshd` plus `azima guest`.
 
 Deployment mounts:
 
 | Path                   | Content                                                  |
 | ---------------------- | -------------------------------------------------------- |
-| `/run/secrets`         | `ssh_host_ed25519_key`, `authorized_keys`, `kalip-token` |
+| `/run/secrets`         | `ssh_host_ed25519_key`, `authorized_keys`, `kalip-token` (only with `kalip-init`) |
 | `/home/agent`          | persistent agent home                                    |
 | `/etc/resolv.conf`     | a real resolver (Docker's 127.0.0.11 fails inside Kata)  |
 
 The agent has passwordless `sudo` inside the VM, so it can read everything in
-the workbench, including its SSH host key, its Kalip token, and the workbench
-token. Both tokens are scoped to that workbench: the Kalip token reads only its
-own guest config, and the workbench token can only follow and import devices
+the workbench, including its SSH host key, its config token (if any), and the workbench
+token. Both tokens must be scoped to that workbench: the config token reads only
+its own guest config, and the workbench token can only follow and import devices
 its own agent has already claimed under a Nebartva grant. Never place a broader
 credential in a workbench.
 
-Environment: `KALIP_INIT_URL` and `KALIP_INIT_TOKEN_FILE`, and optionally
+Environment: `KALIP_INIT_URL` and `KALIP_INIT_TOKEN_FILE` when `kalip-init`
+renders the guest config, and optionally
 `AGENT_UID` to map the `agent` user (and its group) to a host service uid.
 
 ## Agent client
@@ -178,7 +184,7 @@ ssh wrapper shims are bypassed.
 ## Development
 
 ```sh
-make check       # gofmt, vet, race tests, release-policy tests
+make check       # gofmt, vet, race tests, kernel-pin script tests
 make e2e         # boots a QEMU VM and exercises the real kernel path
 make kernel      # the Kata guest kernel into dist/stage-kernel
 make kernel-test # smoke-boots that kernel, then the e2e on its tree
@@ -193,10 +199,14 @@ TCG otherwise.
 
 ## Releases
 
-CalVer in `VERSION` (`YYYY.MM.DD`, `.N` for same-day releases). Pushing a
-new version to `main` publishes a release with the binary archives,
-the Kata guest kernel archive (`azima-kata-kernel_<version>_amd64.tar.gz`,
-built from `kernel/`), and `SHA256SUMS`.
+CalVer in `VERSION` (`YYYY.MM.DD`, `.N` for same-day releases). CI
+publishes `ghcr.io/carlos-sarmiento/azima` and
+`ghcr.io/carlos-sarmiento/azima-workbench` on every push to `main` and for
+each `v*` tag. A `v*` tag also creates a
+[GitHub release](https://github.com/carlos-sarmiento/azima/releases) with the
+binary archives, the Kata guest kernel archive
+(`azima-kata-kernel_<version>_amd64.tar.gz`, built from `kernel/`), and
+`SHA256SUMS`, all produced by `make release`.
 
 Kata's own guest kernels have no USB support. Azima's adds USB/IP plus the
 drivers for what workbenches borrow: USB serial, storage (FAT, exFAT), HID,
@@ -207,9 +217,16 @@ kernel archive's `kata-version` file names that Kata release, and a
 deployment can install exactly it, so runtime and kernel move
 together.
 
-Every release boots the shipped kernel to check its USB/IP client and serial
-drivers, then runs the full e2e on the same kernel tree plus the test-only
-gadget options in `kernel/e2e.conf`. The release workflow also runs weekly
-and on dispatch: when Kata publishes a new release, it pins that release's
-config, builds and tests the kernel, commits the pin with a new `VERSION`, and
-publishes the release from the same run.
+Before a release, `make kernel-test` boots the shipped kernel to check its
+USB/IP client and serial drivers, then runs the full e2e on the same kernel
+tree plus the test-only gadget options in `kernel/e2e.conf`. When Kata
+publishes a new release, `python3 scripts/kata_kernel.py update` pins that
+release's config; test the rebuilt kernel and bump `VERSION` with it.
+
+## Security
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+GNU Affero General Public License v3.0 or later; see [LICENSE](LICENSE).

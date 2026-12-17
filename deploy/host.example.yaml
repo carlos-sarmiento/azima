@@ -1,4 +1,5 @@
-# azima host configuration (served by Kalip; secrets live in the sops overlay).
+# azima host configuration: a mounted file (mode 0600) or fetched over HTTPS,
+# for example rendered by kalip-init. Keep the <secret> values out of Git.
 listen:
   http: ":8740"    # inside the container, behind a TLS proxy
   usbip: ":8741"
@@ -13,7 +14,7 @@ workbenches:
     token_sha256: sha256:<hex of alice's workbench token>
 usb:
   deny: []   # extra "vid:pid" or bus IDs that must never be lent
-  # Verified seven-port hub mapping; the hub stays in the Pi's lower-blue
+  # Example seven-port hub mapping; the hub stays in the Pi's lower-blue
   # socket. Each grant covers both USB 2 and USB 3 paths of one hub socket.
   # Pi ports and the hub's upstream paths are deliberately not lendable.
   # Re-map these bus IDs if using different hardware or an upstream socket.

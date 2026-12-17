@@ -1,4 +1,5 @@
-# azima guest configuration for one workbench (served by Kalip).
+# azima guest configuration for one workbench: mounted at
+# /run/azima/guest.yaml or rendered there by kalip-init.
 api_url: https://azima.example.com
 usbip_address: azima-usbip.example.com:443
 token: <secret workbench token>

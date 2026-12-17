@@ -12,12 +12,7 @@ FROM ghcr.io/carlos-sarmiento/kalip-init:latest AS kalip
 FROM golang:alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-# The private Nebartva resource module comes only from the checksum-verified
-# file proxy CI prepares, mounted as the named
-# build context private-go-proxy; public modules still come from the Go proxy.
-RUN --mount=type=bind,from=private-go-proxy,target=/private-go-proxy \
-    GOFLAGS=-mod=readonly GONOPROXY=none GOPRIVATE= \
-    GOPROXY=file:///private-go-proxy,https://proxy.golang.org go mod download
+RUN go mod download && go mod verify
 COPY cmd ./cmd
 COPY internal ./internal
 COPY VERSION ./
@@ -44,7 +39,8 @@ RUN version=$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -1) \
     && curl -fsSL https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path --profile default --default-toolchain stable \
     && chmod -R a+rwX /opt/rustup /opt/cargo \
     && printf '%s\n' 'export RUSTUP_HOME=/opt/rustup' 'export PATH=/usr/local/go/bin:/opt/cargo/bin:$HOME/.cargo/bin:$HOME/go/bin:$PATH' > /etc/profile.d/toolchains.sh
-RUN useradd --create-home --uid 1000 --user-group --groups dialout,sudo --shell /bin/bash agent \
+RUN groupadd --gid 10001 agent \
+    && useradd --create-home --uid 10001 --gid 10001 --groups dialout,sudo --shell /bin/bash agent \
     && echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent \
     && chmod u=r,g=r,o= /etc/sudoers.d/agent \
     && mkdir -p /run/sshd /etc/ssh/sshd_config.d
